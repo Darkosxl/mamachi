@@ -157,6 +157,13 @@ ${this.#host.getWorkspace()}
       },
       {
         type: "function",
+        name: "list_agents",
+        description:
+          "List every coding agent running right now, one per repository, plus what is queued behind each. Use this before answering \"what's running\" when more than one repository is in play.",
+        parameters: emptyParameters,
+      },
+      {
+        type: "function",
         name: "list_coding_profiles",
         description: "List coding profiles accepted by submit_task.",
         parameters: emptyParameters,
@@ -475,6 +482,35 @@ ${this.#host.getWorkspace()}
         return view === "active"
           ? { repositoryId: active, path: active }
           : { repositories: [...new Set(this.#host.getAvailableWorkspaces?.() ?? [active])] };
+      }
+      case "list_agents": {
+        assertOnlyKeys(input, [], name);
+        const snapshot = this.#host.getSnapshot();
+        const byId = new Map(snapshot.tasks.map((task) => [task.id, task]));
+        const agents = (snapshot.lanes ?? []).flatMap((lane) => {
+          const task = byId.get(lane.taskId);
+          if (!task) return [];
+          return [
+            {
+              repositoryId: lane.repositoryId,
+              taskId: task.id,
+              state: task.state,
+              objective: task.spec.objective,
+              pendingQuestion: task.pendingQuestion,
+              currentStep: this.#host.getTaskFacts?.(task.id)?.currentStep ?? null,
+              queuedBehind: snapshot.queue.filter(
+                (queuedId) => byId.get(queuedId)?.repositoryId === lane.repositoryId,
+              ).length,
+            },
+          ];
+        });
+        return {
+          agents,
+          // Repositories with no agent yet are idle and immediately dispatchable.
+          idleRepositories: (this.#host.getAvailableWorkspaces?.() ?? [this.#host.getWorkspace()]).filter(
+            (repositoryId) => !agents.some((agent) => agent.repositoryId === repositoryId),
+          ),
+        };
       }
       case "list_coding_profiles":
         assertOnlyKeys(input, [], name);

@@ -24,6 +24,12 @@ interface RealtimeBridgeOptions extends VoiceHostCallbacks {
   model?: string;
   voice?: string;
   endpoint?: string;
+  /// Provider label used in errors and logs (e.g. "OpenAI Realtime", "Grok").
+  providerLabel?: string;
+  /// xAI reports cumulative input transcripts on
+  /// `conversation.item.input_audio_transcription.updated` rather than deltas on
+  /// `.delta`; set this to translate them into the delta stream the UI expects.
+  cumulativeInputTranscripts?: boolean;
   initialBriefs?: readonly VoiceBrief[];
   onBriefQueued?: (brief: VoiceBrief) => void;
   onBriefDelivered?: (taskIds: readonly string[]) => void;
@@ -51,6 +57,11 @@ export class RealtimeBridge implements VoiceBridge {
   readonly #model: string;
   readonly #voice: string;
   readonly #endpoint: string;
+  readonly #providerLabel: string;
+  readonly #cumulativeInputTranscripts: boolean;
+  /// Length of the cumulative transcript already emitted this turn, so an
+  /// `updated` event can be reduced to just the newly added text.
+  #cumulativeTranscriptEmitted = 0;
   readonly #reconnectDelaysMs: readonly number[];
   readonly #responseTimeoutMs: number;
   readonly #cancellationTimeoutMs: number;
@@ -85,6 +96,8 @@ export class RealtimeBridge implements VoiceBridge {
     this.#model = options.model ?? "gpt-realtime-2.1";
     this.#voice = options.voice ?? "marin";
     this.#endpoint = options.endpoint ?? "wss://api.openai.com/v1/realtime";
+    this.#providerLabel = options.providerLabel ?? "OpenAI Realtime";
+    this.#cumulativeInputTranscripts = options.cumulativeInputTranscripts ?? false;
     this.#reconnectDelaysMs = options.reconnectDelaysMs?.length
       ? options.reconnectDelaysMs
       : [250, 1_000, 2_000, 5_000];
@@ -141,9 +154,11 @@ export class RealtimeBridge implements VoiceBridge {
   }
 
   async connect(keys: VoiceConnectKeys = {}): Promise<void> {
-    if (keys.openaiApiKey) this.#apiKey = keys.openaiApiKey;
+    // The Grok engine is the same protocol behind a different key.
+    const providedKey = this.#cumulativeInputTranscripts ? keys.xaiApiKey : keys.openaiApiKey;
+    if (providedKey) this.#apiKey = providedKey;
     this.#cancelReconnect();
-    if (!this.#apiKey) throw new Error("OpenAI Realtime requires an API key");
+    if (!this.#apiKey) throw new Error(`${this.#providerLabel} requires an API key`);
     if (this.#socket?.readyState === WebSocket.OPEN) return;
     if (this.#socket) await this.disconnect();
 
@@ -695,7 +710,19 @@ export class RealtimeBridge implements VoiceBridge {
       if (this.#engaged && typeof event["delta"] === "string") {
         this.#options.emit("voice.transcript.user_delta", { text: event["delta"] });
       }
+    } else if (
+      this.#cumulativeInputTranscripts &&
+      type === "conversation.item.input_audio_transcription.updated"
+    ) {
+      // Cumulative transcript: emit only the tail that has not been sent yet.
+      const transcript = event["transcript"];
+      if (this.#engaged && typeof transcript === "string") {
+        const addition = transcript.slice(this.#cumulativeTranscriptEmitted);
+        this.#cumulativeTranscriptEmitted = transcript.length;
+        if (addition) this.#options.emit("voice.transcript.user_delta", { text: addition });
+      }
     } else if (type === "conversation.item.input_audio_transcription.completed") {
+      this.#cumulativeTranscriptEmitted = 0;
       if (this.#engaged && typeof event["transcript"] === "string") {
         const transcript = event["transcript"].trim();
         if (transcript) {

@@ -137,6 +137,7 @@ describe("createVoiceToolkit", () => {
     expect(toolkit.tools().map((tool) => tool.name)).toEqual([
       "wait_for_user",
       "get_workspace",
+      "list_agents",
       "list_coding_profiles",
       "capture_editor_context",
       "submit_task",

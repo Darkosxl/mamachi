@@ -10,6 +10,11 @@ final class AppModel: ObservableObject {
     @Published var isEngaged = false
     @Published var microphoneLevel = 0.0
     @Published var activeTaskId: String?
+    /// One running task per repository lane, oldest claim first. `activeTaskId`
+    /// remains the most recent of these so single-repository views are unchanged.
+    @Published var activeTaskIds: [String] = []
+    /// Every repository registered for dispatch, focused one first.
+    @Published var workspaces: [String] = []
     @Published var queue: [String] = []
     @Published var tasks: [TaskViewState] = []
     @Published var confirmations: [ConfirmationViewState] = []
@@ -75,8 +80,22 @@ final class AppModel: ObservableObject {
         return tasks.first(where: { $0.id == activeTaskId })
     }
 
+    /// Every agent currently holding a repository lane.
+    var activeTasks: [TaskViewState] {
+        activeTaskIds.compactMap { id in tasks.first(where: { $0.id == id }) }
+    }
+
+    /// True when any lane — not only the most recent one — is blocked on you.
+    var anyAwaitingUser: Bool {
+        activeTasks.contains { $0.state == "awaiting_user" }
+    }
+
+    /// A confirmation from any lane blocks that lane, so surface the first one
+    /// rather than only the most recently started agent's.
     var pendingConfirmation: ConfirmationViewState? {
-        confirmations.first(where: { $0.taskId == activeTaskId && $0.state == "pending" })
+        let active = Set(activeTaskIds)
+        return confirmations.first(where: { active.contains($0.taskId) && $0.state == "pending" })
+            ?? confirmations.first(where: { $0.state == "pending" })
     }
 
     var pendingConfirmations: [ConfirmationViewState] {
@@ -96,10 +115,14 @@ final class AppModel: ObservableObject {
             ?? .unavailable(codingAgentBackend)
     }
     var menuBarStatusText: String {
-        if attentionMessage != nil || pendingConfirmation != nil || activeTask?.state == "awaiting_user" {
+        if attentionMessage != nil || pendingConfirmation != nil || anyAwaitingUser {
             return "Mamachi needs you"
         }
         if isEngaged { return voiceState.label }
+        if activeTasks.count > 1 {
+            let coding = activeTasks.filter { $0.state == "running" }.count
+            return coding > 1 ? "Coding in \(coding) repos" : "\(activeTasks.count) agents"
+        }
         if let activeTask {
             return activeTask.state == "running" ? "Coding" : activeTask.stateLabel
         }
@@ -107,7 +130,7 @@ final class AppModel: ObservableObject {
     }
 
     var menuBarSystemImage: String {
-        if attentionMessage != nil || pendingConfirmation != nil || activeTask?.state == "awaiting_user" {
+        if attentionMessage != nil || pendingConfirmation != nil || anyAwaitingUser {
             return "exclamationmark.circle.fill"
         }
         if isEngaged { return "waveform" }
@@ -119,7 +142,7 @@ final class AppModel: ObservableObject {
         if !daemonConnected {
             return .dormant(text: errorMessage == nil ? "Starting…" : "Offline")
         }
-        if attentionMessage != nil || pendingConfirmation != nil || activeTask?.state == "awaiting_user" {
+        if attentionMessage != nil || pendingConfirmation != nil || anyAwaitingUser {
             return .attention(text: "Needs you")
         }
         if voiceState == .error { return .attention(text: voiceState.label) }
@@ -571,6 +594,29 @@ final class AppModel: ObservableObject {
         ipc.sendRequest(type: "workspace.select", payload: ["path": workspace])
     }
 
+    /// Adds repositories Mamachi may dispatch into without changing which one
+    /// has editor focus. Each added repository gets its own agent lane, so this
+    /// is how you go from one concurrent agent to several.
+    func addWorkspaces() {
+        let panel = NSOpenPanel()
+        panel.title = "Add repositories Mamachi can work in"
+        panel.prompt = "Add Repositories"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(filePath: workspace, directoryHint: .isDirectory)
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            ipc.sendRequest(type: "workspace.register", payload: ["path": url.path])
+        }
+    }
+
+    /// Stops dispatching into a repository. Rejected by the daemon while an
+    /// agent still holds that lane.
+    func forgetWorkspace(_ path: String) {
+        ipc.sendRequest(type: "workspace.forget", payload: ["path": path])
+    }
+
     func controlActiveTask(_ action: String) {
         guard let task = activeTask else { return }
         switch action {
@@ -764,6 +810,7 @@ final class AppModel: ObservableObject {
             errorMessage = nil
             syncRuntimeSettings()
             ipc.reportVoiceEngagement(isEngaged, playback: nil)
+            if let registered = payload["workspaces"] as? [String] { workspaces = registered }
             applySnapshot(payload["snapshot"] as? [String: Any])
             applyFacts(payload["facts"] as? [String: Any])
         case "response":
@@ -782,6 +829,9 @@ final class AppModel: ObservableObject {
             applyFacts(payload["facts"] as? [String: Any])
         case "workspace.changed":
             if let path = payload["path"] as? String { workspace = path }
+            if let registered = payload["workspaces"] as? [String] { workspaces = registered }
+        case "workspace.registered":
+            if let registered = payload["workspaces"] as? [String] { workspaces = registered }
         case "context.captured":
             if
                 let id = payload["id"] as? String,
@@ -957,6 +1007,8 @@ final class AppModel: ObservableObject {
     private func applySnapshot(_ rawSnapshot: [String: Any]?) {
         guard let rawSnapshot else { return }
         activeTaskId = rawSnapshot["activeTaskId"] as? String
+        let rawLanes = rawSnapshot["lanes"] as? [[String: Any]] ?? []
+        activeTaskIds = rawLanes.compactMap { $0["taskId"] as? String }
         queue = rawSnapshot["queue"] as? [String] ?? []
         guard let rawTasks = rawSnapshot["tasks"] as? [[String: Any]] else { return }
         let previousByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
@@ -1053,10 +1105,8 @@ final class AppModel: ObservableObject {
                 state: state
             )
         }
-        if
-            let activeTaskId,
-            let question = tasks.first(where: { $0.id == activeTaskId })?.pendingQuestion
-        {
+        // Any blocked lane deserves attention, not just the newest agent's.
+        if let question = activeTasks.compactMap(\.pendingQuestion).first(where: { !$0.isEmpty }) {
             attentionMessage = question
         }
     }

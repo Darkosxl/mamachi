@@ -40,6 +40,8 @@ interface RequestEnvelope {
     | "state.get"
     | "workspace.select"
     | "workspace.focus"
+    | "workspace.register"
+    | "workspace.forget"
     | "editor.state"
     | "context.capture"
     | "context.remove"
@@ -62,7 +64,7 @@ export interface DaemonHooks {
   onContextRemoved?: (id: string) => void;
   onEditorState?: (state: EditorDocumentState) => void;
   onSettingsUpdate?: (settings: RuntimeSettings) => void;
-  onVoiceConnect?: (keys: { apiKey?: string; elevenLabsApiKey?: string }) => void | Promise<void>;
+  onVoiceConnect?: (keys: { apiKey?: string; elevenLabsApiKey?: string; xaiApiKey?: string }) => void | Promise<void>;
   onVoiceDisconnect?: () => void | Promise<void>;
   onVoiceEngagement?: (engaged: boolean, playback: RealtimePlaybackCursor | null) => void;
   onVoiceInterrupt?: (playback: RealtimePlaybackCursor | null) => void;
@@ -122,6 +124,8 @@ function parseRequest(input: unknown): RequestEnvelope {
     "state.get",
     "workspace.select",
     "workspace.focus",
+    "workspace.register",
+    "workspace.forget",
     "editor.state",
     "context.capture",
     "context.remove",
@@ -158,13 +162,19 @@ export class MamachiIpcServer {
   readonly #hooks: DaemonHooks;
   readonly #clients = new Set<ClientSocket>();
   readonly #server: Server<ClientData>;
+  /// The focused repository: where editor context, screenshots and
+  /// project-scoped memories are attributed.
   #workspace: string;
+  /// Every repository a task may target. Each one gets its own mutating lane in
+  /// the controller, so registering N repositories permits N concurrent agents.
+  readonly #workspaces = new Set<string>();
   readonly #screenshotDirectory: string | null;
 
   constructor(options: IpcServerOptions) {
     this.#token = options.token;
     this.#hooks = options.hooks ?? {};
     this.#workspace = realpathSync(options.initialWorkspace ?? process.cwd());
+    this.#workspaces.add(this.#workspace);
     const databasePath = options.databasePath ?? ":memory:";
     this.#screenshotDirectory = databasePath === ":memory:"
       ? null
@@ -189,6 +199,7 @@ export class MamachiIpcServer {
           this.#send(socket, "server.ready", {
             clientId: socket.data.id,
             workspace: this.#workspace,
+            workspaces: this.workspaces,
             snapshot: this.#controller.snapshot(),
             facts: this.#facts.project(this.#controller.snapshot()),
           });
@@ -215,6 +226,11 @@ export class MamachiIpcServer {
 
   get workspace(): string {
     return this.#workspace;
+  }
+
+  /// Registered repositories, focused one first.
+  get workspaces(): string[] {
+    return [this.#workspace, ...[...this.#workspaces].filter((path) => path !== this.#workspace)];
   }
 
   emit(type: string, payload: unknown): void {
@@ -323,11 +339,11 @@ export class MamachiIpcServer {
   async executeCommand(input: unknown): Promise<ActionResult> {
     const command = parseCommand(input);
     if (command.type === "task.submit") {
-      if (command.payload.repositoryId !== this.#workspace) {
+      if (!this.#workspaces.has(command.payload.repositoryId)) {
         return {
           status: "rejected",
           code: "workspace_mismatch",
-          explanation: "The task repository does not match the selected workspace",
+          explanation: "The task repository is not a registered workspace",
         };
       }
       const attachments = this.#artifacts.get(command.payload.attachmentIds);
@@ -493,6 +509,7 @@ export class MamachiIpcServer {
           : [];
         return {
           workspace: this.#workspace,
+          workspaces: this.workspaces,
           snapshot,
           facts: this.#facts.project(snapshot),
           events,
@@ -500,7 +517,8 @@ export class MamachiIpcServer {
         };
       }
       case "workspace.select":
-      case "workspace.focus": {
+      case "workspace.focus":
+      case "workspace.register": {
         if (
           !isObject(request.payload) ||
           !hasOnlyKeys(request.payload, ["path"]) ||
@@ -510,9 +528,44 @@ export class MamachiIpcServer {
         }
         const path = realpathSync(request.payload["path"]);
         if (!statSync(path).isDirectory()) throw new Error("Selected workspace is not a directory");
-        this.#workspace = path;
-        this.emit("workspace.changed", { path, source: request.type === "workspace.focus" ? "vscode" : "user" });
-        return { path };
+        this.#workspaces.add(path);
+        // `register` adds a repository to the multi-repository set without
+        // stealing editor focus, so a dispatch to one repository does not
+        // re-attribute captured context from another.
+        if (request.type !== "workspace.register") {
+          this.#workspace = path;
+          this.emit("workspace.changed", {
+            path,
+            source: request.type === "workspace.focus" ? "vscode" : "user",
+          });
+        }
+        this.emit("workspace.registered", { path, workspaces: this.workspaces });
+        return { path, workspaces: this.workspaces };
+      }
+      case "workspace.forget": {
+        if (
+          !isObject(request.payload) ||
+          !hasOnlyKeys(request.payload, ["path"]) ||
+          typeof request.payload["path"] !== "string"
+        ) {
+          throw new Error("workspace.forget requires one path string");
+        }
+        // The registry holds canonical paths, but a repository that has since
+        // been deleted or unmounted must still be removable, so fall back to a
+        // plain resolve when it cannot be canonicalized.
+        const requested = request.payload["path"];
+        let path: string;
+        try {
+          path = realpathSync(requested);
+        } catch {
+          path = resolve(requested);
+        }
+        if (path === this.#workspace) throw new Error("The focused workspace cannot be forgotten");
+        const holder = (this.#controller.snapshot().lanes ?? []).find((lane) => lane.repositoryId === path);
+        if (holder) throw new Error(`Task ${holder.taskId} is still running in that workspace`);
+        this.#workspaces.delete(path);
+        this.emit("workspace.registered", { path, workspaces: this.workspaces });
+        return { path, workspaces: this.workspaces };
       }
       case "editor.state": {
         if (
@@ -528,7 +581,9 @@ export class MamachiIpcServer {
         }
         const requestedWorkspace = resolve(request.payload["workspace"]);
         const workspace = realpathSync(requestedWorkspace);
-        if (workspace !== this.#workspace) throw new Error("Editor state does not belong to the selected workspace");
+        if (!this.#workspaces.has(workspace)) {
+          throw new Error("Editor state does not belong to a registered workspace");
+        }
         const requestedPath = resolve(requestedWorkspace, request.payload["path"]);
         const relation = relative(requestedWorkspace, requestedPath);
         if (relation === "" || relation === ".." || relation.startsWith(`..${sep}`) || isAbsolute(relation)) {
@@ -573,7 +628,10 @@ export class MamachiIpcServer {
         return settings;
       }
       case "voice.connect": {
-        if (!isObject(request.payload) || !hasOnlyKeys(request.payload, ["apiKey", "elevenLabsApiKey"])) {
+        if (
+          !isObject(request.payload) ||
+          !hasOnlyKeys(request.payload, ["apiKey", "elevenLabsApiKey", "xaiApiKey"])
+        ) {
           throw new Error("voice.connect payload is invalid");
         }
         const apiKey = request.payload["apiKey"];
@@ -587,9 +645,14 @@ export class MamachiIpcServer {
         ) {
           throw new Error("voice.connect elevenLabsApiKey must be a non-empty string");
         }
+        const xaiApiKey = request.payload["xaiApiKey"];
+        if (xaiApiKey !== undefined && (typeof xaiApiKey !== "string" || xaiApiKey.length === 0)) {
+          throw new Error("voice.connect xaiApiKey must be a non-empty string");
+        }
         await this.#hooks.onVoiceConnect?.({
           ...(typeof apiKey === "string" ? { apiKey } : {}),
           ...(typeof elevenLabsApiKey === "string" ? { elevenLabsApiKey } : {}),
+          ...(typeof xaiApiKey === "string" ? { xaiApiKey } : {}),
         });
         return { connected: true };
       }

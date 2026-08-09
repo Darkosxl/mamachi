@@ -304,3 +304,69 @@ test("IPC artifact getters enforce task ownership", async () => {
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("IPC registers extra repositories and dispatches to each concurrently", async () => {
+  const alpha = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-repo-alpha-")));
+  const beta = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-repo-beta-")));
+  const server = new MamachiIpcServer({
+    token: "multi-repo-token",
+    port: 0,
+    initialWorkspace: alpha,
+  });
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, {
+    headers: { Authorization: "Bearer multi-repo-token" },
+  });
+  const submit = (repositoryId: string) =>
+    request(socket, "command.execute", {
+      command: {
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: {
+          repositoryId,
+          objective: `Change behavior in ${repositoryId}`,
+          acceptanceCriteria: ["The changed behavior is verified"],
+          constraints: [],
+          attachmentIds: [],
+          codingProfileId: null,
+        },
+      },
+    });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", () => resolve());
+      socket.once("error", reject);
+    });
+
+    // An unregistered repository is refused.
+    const unregistered = await submit(beta);
+    expect((unregistered.result as { status?: string; code?: string }).code).toBe("workspace_mismatch");
+
+    // Registering beta must not steal focus from alpha.
+    const registered = await request(socket, "workspace.register", { path: beta });
+    expect(registered.ok).toBe(true);
+    expect((registered.result as { workspaces: string[] }).workspaces).toEqual([alpha, beta]);
+    expect(server.workspace).toBe(alpha);
+
+    expect((await submit(alpha)).ok).toBe(true);
+    expect((await submit(beta)).ok).toBe(true);
+
+    // Both repositories hold a lane, so both agents run at once.
+    const lanes = server.snapshot().lanes ?? [];
+    expect(lanes.map((lane) => lane.repositoryId).sort()).toEqual([alpha, beta].sort());
+    expect(server.snapshot().queue).toEqual([]);
+    expect(server.snapshot().tasks.filter((task) => task.state === "running")).toHaveLength(2);
+
+    // A repository with a live agent cannot be dropped.
+    const forgotten = await request(socket, "workspace.forget", { path: beta });
+    expect(forgotten.ok).toBe(false);
+    expect(forgotten.error).toContain("still running");
+  } finally {
+    socket.close();
+    server.close();
+    rmSync(alpha, { recursive: true, force: true });
+    rmSync(beta, { recursive: true, force: true });
+  }
+});

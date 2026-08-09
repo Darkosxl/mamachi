@@ -10,6 +10,7 @@ import {
 } from "@mamachi/protocol";
 import {
   applyEvent,
+  holdsLane,
   replayEvents,
   snapshotState,
   type ControllerSnapshot,
@@ -123,7 +124,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.state !== "running" || !task.activeRunId) {
+        if (!holdsLane(this.#state, task) || task.state !== "running" || !task.activeRunId) {
           return this.#reject("invalid_state", `Task ${taskId} is not running`);
         }
         const duplicateOpenQuestion = [...this.#state.questions.values()].some(
@@ -172,7 +173,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.activeRunId !== runId) {
+        if (!holdsLane(this.#state, task) || task.activeRunId !== runId) {
           return this.#reject("stale_run", `Run ${runId} is not active for task ${taskId}`);
         }
         const event = this.#event(
@@ -212,7 +213,7 @@ export class TaskController {
       () => {
         const current = this.#state.tasks.get(taskId);
         if (!current) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (current.id !== this.#state.activeTaskId || current.state !== "running" || !current.activeRunId) {
+        if (!holdsLane(this.#state, current) || current.state !== "running" || !current.activeRunId) {
           return this.#reject("invalid_state", `Task ${taskId} is not running`);
         }
 
@@ -345,7 +346,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.activeRunId !== artifact.runId) {
+        if (!holdsLane(this.#state, task) || task.activeRunId !== artifact.runId) {
           return this.#reject("stale_run", `Artifact ${artifact.id} does not belong to the active task run`);
         }
         const event = this.#event(
@@ -390,7 +391,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || !task.activeRunId || task.state !== "running") {
+        if (!holdsLane(this.#state, task) || !task.activeRunId || task.state !== "running") {
           return this.#reject("stale_run", `Task ${taskId} has no running slot for a workspace conflict`);
         }
         const runId = task.activeRunId;
@@ -436,45 +437,59 @@ export class TaskController {
         createdAt: this.#now(),
       },
       () => {
-        const taskId = this.#state.activeTaskId;
-        if (!taskId) return this.#reject("nothing_to_recover", "No task owns the active slot");
-        const task = this.#requiredTask(taskId);
-        if (!(task.state === "running" || task.state === "pause_requested") || !task.activeRunId) {
-          return this.#reject("nothing_to_recover", `Task ${taskId} is already ${task.state}`);
+        // Every lane can hold an unfinished run, so recovery is per-lane:
+        // interrupt each one, record its boundary, and leave it paused.
+        const recoverable = [...this.#state.lanes.values()]
+          .map((taskId) => this.#requiredTask(taskId))
+          .filter(
+            (task) =>
+              (task.state === "running" || task.state === "pause_requested") && task.activeRunId !== null,
+          );
+        if (recoverable.length === 0) {
+          return this.#reject("nothing_to_recover", "No lane holds an unfinished run");
         }
 
-        const runId = task.activeRunId;
-        const interrupted = this.#event(
-          "run.interrupted",
-          { runId, reason: "daemon restarted with an unfinished run" },
-          recoveryId,
-          task,
-          runId,
-        );
-        const recoveryBoundary = task.codingSession
-          ? this.#event(
-              "coder.recoveryBoundary",
-              {
-                sessionId: task.codingSession.id,
-                runId,
-                reason: "Daemon recovery stopped at an unknown in-flight tool boundary; no tool call was replayed",
-                unknownToolCall: true,
-              },
+        const events: NewDomainEvent[] = [];
+        for (const task of recoverable) {
+          const runId = task.activeRunId as string;
+          events.push(
+            this.#event(
+              "run.interrupted",
+              { runId, reason: "daemon restarted with an unfinished run" },
               recoveryId,
               task,
               runId,
-              "coder",
-            )
-          : null;
-        const paused = this.#event(
-          "task.paused",
-          { runId, reason: "recovery requires explicit resume" },
-          recoveryId,
-          task,
-          runId,
-        );
-        if (recoveryBoundary) return this.#accept([interrupted, recoveryBoundary, paused], task.id);
-        return this.#accept([interrupted, paused], task.id);
+            ),
+          );
+          if (task.codingSession) {
+            events.push(
+              this.#event(
+                "coder.recoveryBoundary",
+                {
+                  sessionId: task.codingSession.id,
+                  runId,
+                  reason:
+                    "Daemon recovery stopped at an unknown in-flight tool boundary; no tool call was replayed",
+                  unknownToolCall: true,
+                },
+                recoveryId,
+                task,
+                runId,
+                "coder",
+              ),
+            );
+          }
+          events.push(
+            this.#event(
+              "task.paused",
+              { runId, reason: "recovery requires explicit resume" },
+              recoveryId,
+              task,
+              runId,
+            ),
+          );
+        }
+        return this.#accept(events, recoverable[0]?.id);
       },
     );
 
@@ -532,17 +547,20 @@ export class TaskController {
       { id: taskId, repositoryId: spec.repositoryId },
     );
     const events: NewDomainEvent[] = [created, enqueued];
-
-    if (!this.#state.activeTaskId) {
-      events.push(
-        this.#event(
-          "task.started",
-          { runId: this.#createId(), revision: 1 },
-          command.id,
-          { id: taskId, repositoryId: spec.repositoryId },
-        ),
-      );
-    }
+    // The new task starts immediately when its repository's lane is free.
+    // Other repositories keep running untouched, which is what makes
+    // simultaneous multi-repository work possible.
+    const pendingQueue = [...this.#state.queue];
+    pendingQueue.splice(
+      Math.min(enqueued.payload.position, pendingQueue.length),
+      0,
+      taskId,
+    );
+    events.push(
+      ...this.#admitQueuedEvents(command.id, pendingQueue, {
+        [taskId]: spec.repositoryId,
+      }),
+    );
 
     return this.#accept(events, taskId);
   }
@@ -552,7 +570,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (task.id !== this.#state.activeTaskId || task.state !== "running") {
+    if (!holdsLane(this.#state, task) || task.state !== "running") {
       return this.#reject("invalid_state", `Task ${task.id} is not the running task`);
     }
 
@@ -571,7 +589,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (!(task.state === "paused" || task.state === "awaiting_user") || task.id !== this.#state.activeTaskId) {
+    if (!(task.state === "paused" || task.state === "awaiting_user") || !holdsLane(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} must be paused or awaiting input before revision`);
     }
     if (command.payload.spec.repositoryId !== task.repositoryId) {
@@ -597,7 +615,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (!(task.state === "paused" || task.state === "awaiting_user") || task.id !== this.#state.activeTaskId) {
+    if (!(task.state === "paused" || task.state === "awaiting_user") || !holdsLane(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} does not own a resumable active slot`);
     }
 
@@ -660,7 +678,7 @@ export class TaskController {
       question.state !== "open" ||
       question.taskRevision !== task.revision ||
       task.state !== "awaiting_user" ||
-      task.id !== this.#state.activeTaskId
+      !holdsLane(this.#state, task)
     ) {
       return this.#reject("stale_question", "This question is stale or was already answered");
     }
@@ -698,7 +716,7 @@ export class TaskController {
       return this.#reject("terminal_task", `Task ${task.id} is already ${task.state}`);
     }
 
-    const wasActive = task.id === this.#state.activeTaskId;
+    const heldLane = holdsLane(this.#state, task);
     const events: NewDomainEvent[] = [
       this.#event(
         "task.cancelled",
@@ -708,9 +726,15 @@ export class TaskController {
         task.activeRunId ?? undefined,
       ),
     ];
-    if (wasActive) {
-      const startNext = this.#startNextEvent(command.id);
-      if (startNext) events.push(startNext);
+    if (heldLane) {
+      events.push(
+        ...this.#admitQueuedEvents(
+          command.id,
+          this.#state.queue.filter((queuedId) => queuedId !== task.id),
+          {},
+          [task.repositoryId],
+        ),
+      );
     }
     return this.#accept(events, task.id);
   }
@@ -754,7 +778,7 @@ export class TaskController {
     if (confirmation.taskRevision !== task.revision || confirmation.state !== "pending") {
       return this.#reject("stale_confirmation", "This confirmation is stale or was already resolved");
     }
-    if (task.state !== "awaiting_user" || task.id !== this.#state.activeTaskId) {
+    if (task.state !== "awaiting_user" || !holdsLane(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} is not awaiting this approval`);
     }
 
@@ -809,7 +833,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || !task.activeRunId) {
+        if (!holdsLane(this.#state, task) || !task.activeRunId) {
           return this.#reject("invalid_state", `Task ${task.id} has no active run`);
         }
         if (!(task.state === "running" || task.state === "pause_requested")) {
@@ -832,8 +856,9 @@ export class TaskController {
           if (!validation.valid) return this.#reject("verification_incomplete", validation.explanation);
         }
         const events: NewDomainEvent[] = [finished];
-        const startNext = this.#startNextEvent(signalId);
-        if (startNext) events.push(startNext);
+        events.push(
+          ...this.#admitQueuedEvents(signalId, this.#state.queue, {}, [task.repositoryId]),
+        );
         return this.#accept(events, task.id);
       },
     );
@@ -842,18 +867,39 @@ export class TaskController {
     return execution.result;
   }
 
-  #startNextEvent(correlationId: string): NewDomainEvent<"task.started"> | null {
-    const nextTaskId = this.#state.queue[0];
-    if (!nextTaskId) return null;
-    const nextTask = this.#requiredTask(nextTaskId);
-    const runId = this.#createId();
-    return this.#event(
-      "task.started",
-      { runId, revision: nextTask.revision },
-      correlationId,
-      nextTask,
-      runId,
-    );
+  /// Starts every queued task whose repository lane is free, in queue order.
+  ///
+  /// Lane occupancy is simulated locally because these events are computed
+  /// before any of them is applied: `freeing` lanes are about to be released by
+  /// earlier events in the same decision, and `extraTasks` covers a task that
+  /// is being created by this same decision and so is not in `#state` yet.
+  #admitQueuedEvents(
+    correlationId: string,
+    queue: readonly string[],
+    extraTasks: Readonly<Record<string, string>> = {},
+    freeing: readonly string[] = [],
+  ): NewDomainEvent<"task.started">[] {
+    const occupied = new Map(this.#state.lanes);
+    for (const repositoryId of freeing) occupied.delete(repositoryId);
+
+    const events: NewDomainEvent<"task.started">[] = [];
+    for (const queuedTaskId of queue) {
+      const known = this.#state.tasks.get(queuedTaskId);
+      const repositoryId = known?.repositoryId ?? extraTasks[queuedTaskId];
+      if (!repositoryId || occupied.has(repositoryId)) continue;
+      const runId = this.#createId();
+      events.push(
+        this.#event(
+          "task.started",
+          { runId, revision: known?.revision ?? 1 },
+          correlationId,
+          { id: queuedTaskId, repositoryId },
+          runId,
+        ),
+      );
+      occupied.set(repositoryId, queuedTaskId);
+    }
+    return events;
   }
 
   #requiredTask(taskId: string): TaskRecord {

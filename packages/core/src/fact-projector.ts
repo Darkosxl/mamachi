@@ -42,7 +42,10 @@ export interface TaskFacts {
 
 export interface FactSnapshot {
   seq: number;
+  /// The most recently started active task, kept for single-repository clients.
   activeTask: TaskFacts | null;
+  /// One entry per repository lane currently running work, oldest claim first.
+  activeTasks: TaskFacts[];
   tasks: TaskFacts[];
 }
 
@@ -55,9 +58,14 @@ export class FactProjector {
 
   project(snapshot: ControllerSnapshot): FactSnapshot {
     const tasks = snapshot.tasks.map((task) => this.projectTask(task, snapshot.seq));
+    const activeTasks = (snapshot.lanes ?? []).flatMap((lane) => {
+      const facts = tasks.find((candidate) => candidate.taskId === lane.taskId);
+      return facts ? [facts] : [];
+    });
     return {
       seq: snapshot.seq,
       activeTask: tasks.find((facts) => facts.taskId === snapshot.activeTaskId) ?? null,
+      activeTasks,
       tasks,
     };
   }
