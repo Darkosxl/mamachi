@@ -207,8 +207,15 @@ Worktrees are created as siblings of the main checkout, never nested inside it.
 an API and updating the client that calls it — the voice tool
 `submit_linked_tasks` dispatches one task per repository under a shared change id.
 They run in parallel, each agent is told which sibling repositories belong to the
-same change so its pull request can reference them, and `get_link_group` reports
-whether the whole change has landed.
+same change, and `get_link_group` reports whether the whole change has landed,
+including each repository's pull request.
+
+Pull-request URLs are read back out of recorded evidence — `gh pr create` prints
+them — so Mamachi never claims a pull request exists on a model's word. Once at
+least two repositories have one, `link_pull_requests` comments each pull request
+with links to its siblings. That comment is an external publication, so it is
+dispatched as a task and raises its own approval card rather than being posted
+behind your back.
 
 **Concurrency budget.** Lanes stop two agents sharing a checkout, but every live
 agent is another coding process and another provider stream on one account, so
@@ -216,8 +223,9 @@ total concurrency is capped (default 3, `MAMACHI_MAX_CONCURRENT_AGENTS`).
 Registering twenty repositories does not start twenty agents. The budget counts
 agents that are actually running: a task parked on an approval card keeps its lane
 but frees its budget, so queued work elsewhere proceeds. A transient provider rate
-limit is waited out and the run resumes, rather than failing a run you would have
-to redo.
+limit is waited out and the run resumes on any backend, rather than failing a run
+you would have to redo; a limit that will not clear on its own — spent quota,
+billing, a plan ceiling — still fails immediately and says so.
 
 ### Windows and Linux terminal client
 

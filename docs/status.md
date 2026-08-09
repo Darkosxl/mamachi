@@ -27,7 +27,7 @@ coding runs.
 Reproduce with:
 
 ```bash
-bun run check                                      # 165 Bun + 48 Swift pass; no drift
+bun run check                                      # 175 Bun + 48 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
@@ -102,7 +102,16 @@ is exercised manually and is **not** covered by automated tests.
   conflict, and records explicit reconciliation on resume.
 - Focused-editor paths canonicalized across macOS symlink aliases.
 - Deterministic fact projection separates implementation, verification,
-  blocker, decision, file, and progress state from model prose.
+  blocker, decision, file, and progress state from model prose. Pull requests a
+  task opened are recovered from recorded evidence, so an unopened one is never
+  reported as open.
+- A transient provider rate limit (429, overloaded, resource exhausted) waits and
+  resumes the same session on all three backends, bounded by three coarse delays
+  and honouring a clamped `retry-after`. Limits that will not clear on their own —
+  spent quota, billing, plan ceilings — still fail fast.
+- Coordinated cross-repository changes share a `linkGroupId`, run in parallel, and
+  can cross-reference each other's pull requests. The cross-link is dispatched as
+  a task, so the comment passes the same approval card as any other publication.
 - Read-only passive observer receives bounded projected facts, cannot call
   tools, cannot mutate controller state, and cannot add latency to the control
   path.
@@ -202,8 +211,6 @@ Each of these is a real, scoped piece of work. Contributions welcome — see
 | Unix-domain socket IPC | The design specifies a Unix socket with length-prefixed frames. Reality is a loopback TCP WebSocket with Bearer auth. Everything else in that section is implemented. |
 | ~20 catalogued events | `intent.updated`, `task.phaseChanged`, `plan.updated`, `step.*`, `decision.recorded`, `blocker.*`, `verification.*`, and the `voice.*` lifecycle events have no schema and no emitter. Phase is derived, not evented. |
 | Relational read models | Eight tables exist as DDL with zero readers and zero writers. Intent drafts have no implementation at all. |
-| Pull-request URL cross-linking | Linked tasks share a `linkGroupId` and each agent is told its sibling repositories, so pull requests reference the change and each other by name. Substituting the siblings' actual PR URLs would need a second pass after every sibling opens one. |
-| Rate-limit retry for OMP | The bounded retry-and-resume on a transient provider rate limit is implemented for the Codex and Claude runners. The embedded OMP runner surfaces provider errors through the SDK and still fails the run. |
 | External-backend steering | `askCoder`/`steer`/`followUp` return `false` for Codex and Claude; live steering is OMP-only. `steerCoder`/`followUpCoder` are wired in the daemon but no voice tool calls them. |
 | Login item and automatic updater | Neither exists. Updates are explicitly manual; the release path is versioned, signed, notarized, and checksummed. |
 

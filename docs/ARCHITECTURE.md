@@ -238,6 +238,11 @@ automatically its own lane — that is what lets one repository host several age
 main repository's shared store, both outside the tree. `gitWritableRoots` resolves
 both so a commit-authorizing task is not sandboxed out of committing.
 
+Concurrent agents also multiply provider load, so a transient rate limit is
+retried rather than failed: both runners wait a bounded, clamped delay and resume
+the same session (`rate-limit.ts`). Limits that will not clear on their own are
+excluded, because retrying spent quota would loop and tell the user nothing.
+
 On top of lane exclusivity sits a **concurrency budget** (`maxConcurrentAgents`,
 default 3): every live agent is another child process and provider stream on one
 account, so registering twenty repositories must not start twenty agents. The
