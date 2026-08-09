@@ -11,6 +11,21 @@ describe("assessToolCall", () => {
     expect(assessment.category).toBe("routine");
   });
 
+  test("requires approval for opening or merging a pull request", () => {
+    for (const command of [
+      "gh pr create --fill",
+      "gh pr merge 42 --squash",
+      "glab mr create --title Fix",
+    ]) {
+      expect(assessToolCall("bash", { command }, repository)).toMatchObject({
+        tier: "visual_approval",
+        category: "external_publication",
+      });
+    }
+    // Reading pull-request state publishes nothing.
+    expect(assessToolCall("bash", { command: "gh pr list" }, repository).tier).toBe("automatic");
+  });
+
   test("requires exact approval for external and out-of-repository effects", () => {
     const publication = assessToolCall("bash", { command: "git push origin main" }, repository);
     const outsideWrite = assessToolCall("write", { path: "/tmp/other/file.ts", content: "unsafe" }, repository);
