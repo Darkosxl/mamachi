@@ -20,6 +20,14 @@ import { MacComputerController } from "./computer-control.ts";
 import { OmpObserverBackend, PassiveObserver } from "./observer.ts";
 import { VoiceBriefStore } from "./voice-brief-store.ts";
 import { resolveEncryptionKey } from "./encryption-key.ts";
+import { policyHookFlag, runPolicyHook } from "./policy-hook.ts";
+
+// The coding CLIs invoke this same binary as their PreToolUse hook, so that mode
+// has to be handled before any daemon state is touched.
+if (process.argv.includes(policyHookFlag)) {
+  await runPolicyHook();
+  process.exit(0);
+}
 
 const token = process.env["MAMACHI_TOKEN"] ?? Bun.randomUUIDv7();
 const port = Number.parseInt(process.env["MAMACHI_PORT"] ?? "47821", 10);

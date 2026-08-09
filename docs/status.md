@@ -27,7 +27,7 @@ coding runs.
 Reproduce with:
 
 ```bash
-bun run check                                      # 191 Bun + 48 Swift pass; no drift
+bun run check                                      # 201 Bun + 48 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
@@ -129,6 +129,13 @@ is exercised manually and is **not** covered by automated tests.
   bounded reconnect, and inactivity/cancellation watchdogs that replace wedged
   provider sessions automatically. The connection stays open while the
   microphone sleeps.
+- Grok Voice Agent as a third engine, reusing the Realtime bridge against xAI's
+  OpenAI-compatible endpoint, including its cumulative-input-transcript
+  divergence. Selectable in onboarding and Settings with its own Keychain-stored
+  xAI key; it does not require an OpenAI key.
+- The PreToolUse policy hook the external CLIs call is this daemon's own binary,
+  not a POSIX shell pipeline, so tool authorization is platform-independent. It
+  still fails closed on an unreachable, unauthorized, or unconfigured service.
 - Selectable cascaded engine: ElevenLabs Scribe v2 Realtime STT → GPT-5.5 via
   the streaming Responses API (reasoning effort `none`) → ElevenLabs Flash v2.5
   TTS, with chunk-relative character alignment accumulated into an absolute

@@ -238,6 +238,17 @@ automatically its own lane — that is what lets one repository host several age
 main repository's shared store, both outside the tree. `gitWritableRoots` resolves
 both so a commit-authorizing task is not sandboxed out of committing.
 
+**The policy hook is the daemon, not a shell pipeline.** Codex and Claude call a
+PreToolUse hook before every tool call, and Mamachi's answer to it is authoritative
+— the hook fails closed, so a hook that cannot execute denies everything. It used
+to be a POSIX one-liner around `/usr/bin/curl`, which meant tool authorization —
+and therefore the entire coding path — only functioned on macOS. It now invokes
+this daemon's own binary with `--mamachi-policy-hook`, reading the payload from
+stdin and POSTing it to the loopback policy service. `policyHookCommand` passes the
+entry script when `execPath` is the Bun runtime and omits it for the packaged
+single-file build, and quotes every part so the string survives both `sh` and
+`cmd.exe`.
+
 **Read-only tasks are scheduled outside the lanes.** A lookup that only reads can
 safely run beside the agent that is writing, so `spec.mode === "read_only"` claims
 no lane and is tracked in `state.readOnlyRuns` against its own budget

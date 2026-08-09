@@ -27,6 +27,8 @@ final class AppModel: ObservableObject {
     @Published var needsAPIKey = false
     @Published var hasElevenLabsKey = false
     @Published var needsElevenLabsKey = false
+    @Published var hasXaiKey = false
+    @Published var needsXaiKey = false
     @Published var drawerExpanded = false
     @Published var collapsedOverlaySize: OverlaySizePreset
     @Published var expandedOverlaySize: OverlaySizePreset
@@ -219,6 +221,7 @@ final class AppModel: ObservableObject {
         transcripts = (try? transcriptStore?.load()) ?? []
         hasAPIKey = ((try? keychain.loadAPIKey()) ?? nil) != nil
         hasElevenLabsKey = ((try? keychain.loadElevenLabsKey()) ?? nil) != nil
+        hasXaiKey = ((try? keychain.loadXaiKey()) ?? nil) != nil
         workspace = UserDefaults.standard.string(forKey: "workspace")
             ?? ProcessInfo.processInfo.environment["MAMACHI_WORKSPACE"]
             ?? (try? DaemonProcess.projectRoot().path)
@@ -480,6 +483,23 @@ final class AppModel: ObservableObject {
             return
         }
         do {
+            // Grok speaks its own provider, so it needs an xAI key and no OpenAI one.
+            if voiceEngine == .grok {
+                guard let xaiKey = try keychain.loadXaiKey(), !xaiKey.isEmpty else {
+                    resumeEngagementAfterKey = isEngaged
+                    isEngaged = false
+                    ipc.reportVoiceEngagement(false, playback: nil)
+                    needsXaiKey = true
+                    errorMessage = "Add an xAI API key to use the Grok voice."
+                    openSettings()
+                    return
+                }
+                needsXaiKey = false
+                voiceState = .connecting
+                ipc.reportVoiceEngagement(isEngaged, playback: nil)
+                ipc.sendRequest(type: "voice.connect", payload: ["xaiApiKey": xaiKey])
+                return
+            }
             guard let apiKey = try keychain.loadAPIKey(), !apiKey.isEmpty else {
                 resumeEngagementAfterKey = isEngaged
                 isEngaged = false
@@ -581,6 +601,35 @@ final class AppModel: ObservableObject {
             try keychain.deleteElevenLabsKey()
             hasElevenLabsKey = false
             if voiceEngine == .cascade { disconnectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveXaiKey(_ rawKey: String) {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            removeXaiKey()
+            return
+        }
+        do {
+            try keychain.saveXaiKey(key)
+            hasXaiKey = true
+            needsXaiKey = false
+            let shouldEngage = resumeEngagementAfterKey
+            resumeEngagementAfterKey = false
+            if shouldEngage { isEngaged = true }
+            if shouldEngage || pendingText != nil { connectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeXaiKey() {
+        do {
+            try keychain.deleteXaiKey()
+            hasXaiKey = false
+            if voiceEngine == .grok { disconnectVoice() }
         } catch {
             errorMessage = error.localizedDescription
         }

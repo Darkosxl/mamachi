@@ -6,6 +6,7 @@ struct SettingsView: View {
     @ObservedObject var diagnostics: DiagnosticsService
     @State private var apiKey = ""
     @State private var elevenLabsKey = ""
+    @State private var xaiKey = ""
     @State private var codingProvider: CodingProvider = .anthropic
     @State private var codingCredential = ""
     @State private var primaryModel: String
@@ -109,6 +110,36 @@ struct SettingsView: View {
                     if !model.hasElevenLabsKey {
                         Label(
                             "Cascaded voice cannot connect until an ElevenLabs API key is added.",
+                            systemImage: "exclamationmark.triangle"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
+                }
+
+                if model.voiceEngine == .grok {
+                    SecureField(
+                        model.hasXaiKey ? "xAI key stored in Keychain" : "xAI API key",
+                        text: $xaiKey
+                    )
+                    .textContentType(.password)
+                    HStack {
+                        Button(model.hasXaiKey ? "Replace Key" : "Save Key") {
+                            model.saveXaiKey(xaiKey)
+                            xaiKey = ""
+                        }
+                        .disabled(xaiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if model.hasXaiKey {
+                            Button("Remove", role: .destructive) { model.removeXaiKey() }
+                        }
+                        Spacer()
+                        Text(model.hasXaiKey ? "Stored in macOS Keychain" : "Required")
+                            .font(.caption)
+                            .foregroundStyle(model.hasXaiKey ? .green : .orange)
+                    }
+                    if !model.hasXaiKey {
+                        Label(
+                            "Grok voice cannot connect until an xAI API key is added. The OpenAI key above is not used by this engine.",
                             systemImage: "exclamationmark.triangle"
                         )
                         .font(.caption)

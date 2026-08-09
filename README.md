@@ -239,8 +239,11 @@ billing, a plan ceiling — still fails immediately and says so.
 
 The daemon is portable Bun/TypeScript. Everything platform-bound lives in the
 macOS app (overlay, audio capture, Keychain, wake gesture) or behind the
-computer-control tools, which reject with `unsupported_platform` off macOS. So
-off-macOS you run the daemon and drive it in text mode:
+computer-control tools, which reject with `unsupported_platform` off macOS. The
+policy hook the coding CLIs call is the daemon's own binary rather than a shell
+pipeline, so tool authorization works the same on every platform — that matters
+because the hook fails closed, and a hook that cannot run would deny every tool
+call. So off-macOS you run the daemon and drive it in text mode:
 
 ```bash
 bun run daemon      # in one terminal
@@ -254,12 +257,16 @@ for the command list. Voice input and the overlay remain macOS-only.
 
 ### Choosing a voice engine
 
-`settings.update` selects the engine: `realtime` (OpenAI speech-to-speech),
-`cascade` (ElevenLabs STT → GPT-5.5 → ElevenLabs TTS), or `grok` (xAI's Grok
-Voice Agent, `grok-voice-latest`). Grok's realtime API is OpenAI-compatible, so
-it reuses the same bridge against `wss://api.x.ai/v1/realtime` with an
-`XAI_API_KEY`; override the model with `MAMACHI_GROK_MODEL` and the voice
-(`ara`, `rex`, `sal`, `eve`, `leo`) with `MAMACHI_GROK_VOICE`.
+Pick the engine in Settings → Voice, or during onboarding: `realtime` (OpenAI
+speech-to-speech), `cascade` (ElevenLabs STT → GPT-5.5 → ElevenLabs TTS), or
+`grok` (xAI's Grok Voice Agent, `grok-voice-latest`). Each engine asks only for
+its own provider's key — Grok needs an xAI key and does not use an OpenAI one —
+and stores it in the Keychain like the others.
+
+Grok's realtime API is OpenAI-compatible, so it reuses the same bridge against
+`wss://api.x.ai/v1/realtime`. Headless, set `XAI_API_KEY`; override the model with
+`MAMACHI_GROK_MODEL` and the voice (`ara`, `rex`, `sal`, `eve`, `leo`) with
+`MAMACHI_GROK_VOICE`.
 
 ### Build and run the macOS app
 

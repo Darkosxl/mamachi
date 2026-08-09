@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { gitLayout, gitWritableRoots } from "./worktree.ts";
 import { defaultRateLimitDelaysMs, isTransientRateLimit, rateLimitDelayMs } from "./rate-limit.ts";
+import { policyHookCommand } from "./policy-hook.ts";
 import type { ActionResult, DomainEvent } from "@mamachi/protocol";
 import type { EvidenceArtifact, ToolEvidenceInput } from "./artifact-store.ts";
 import type { TaskRecord } from "./domain.ts";
@@ -122,14 +123,24 @@ function nonEmptyString(value: unknown): string | null {
 function executableCandidates(backend: ExternalCodingBackend): string[] {
   const home = homedir();
   const command = backend === "codex" ? "codex" : "claude";
-  const candidates = [
-    join(home, ".local", "bin", command),
-    join(home, ".bun", "bin", command),
-    join(home, ".npm-global", "bin", command),
-    join(home, ".claude", "local", command),
-    join("/opt/homebrew/bin", command),
-    join("/usr/local/bin", command),
+  // npm installs these as `.cmd` shims on Windows, so the bare name never exists
+  // there. Harmless on POSIX, where the suffixed paths simply do not exist.
+  const names = process.platform === "win32" ? [`${command}.cmd`, `${command}.exe`, command] : [command];
+  const directories = [
+    join(home, ".local", "bin"),
+    join(home, ".bun", "bin"),
+    join(home, ".npm-global", "bin"),
+    join(home, ".claude", "local"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    ...(process.platform === "win32"
+      ? [
+          join(process.env["APPDATA"] ?? join(home, "AppData", "Roaming"), "npm"),
+          join(home, "AppData", "Local", "Programs"),
+        ]
+      : []),
   ];
+  const candidates = directories.flatMap((directory) => names.map((name) => join(directory, name)));
   const nvmRoot = join(home, ".nvm", "versions", "node");
   try {
     const versions = readdirSync(nvmRoot, { withFileTypes: true })
@@ -137,7 +148,9 @@ function executableCandidates(backend: ExternalCodingBackend): string[] {
       .map((entry) => entry.name)
       .sort()
       .reverse();
-    for (const version of versions) candidates.push(join(nvmRoot, version, "bin", command));
+    for (const version of versions) {
+      for (const name of names) candidates.push(join(nvmRoot, version, "bin", name));
+    }
   } catch {
     // NVM is optional.
   }
@@ -758,20 +771,10 @@ export class ExternalCliRunner {
   }
 
   #policyHookCommand(): string {
-    const fallback = JSON.stringify({
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason: "Mamachi policy service was unavailable; the tool was blocked",
-      },
-    });
-    return [
-      'response="$(/usr/bin/curl --fail --silent --show-error --max-time 35',
-      '--request POST --header "Authorization: Bearer $MAMACHI_POLICY_TOKEN"',
-      '--header "Content-Type: application/json" --data-binary @- "$MAMACHI_POLICY_URL")"',
-      `|| { printf '%s\\n' '${fallback}'; exit 0; };`,
-      "printf '%s' \"$response\"",
-    ].join(" ");
+    // Runs the daemon's own binary rather than a POSIX shell pipeline, so the hook
+    // — which fails closed, and would therefore deny every tool call if it could
+    // not run — works on Windows and Linux as well as macOS.
+    return policyHookCommand(process.execPath, Bun.main);
   }
 
   #startPolicyHookServer(task: TaskRecord): PolicyHookServer {
