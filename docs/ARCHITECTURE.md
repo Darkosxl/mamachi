@@ -208,8 +208,10 @@ passes `artifact.id` as the signal id, so an artifact can never double-record.
 `assertStateInvariants` after **every** event:
 
 - no duplicate queue ids; every queued id exists and is `queued`
-- `activeTaskId`, if set, names a task in `running | pause_requested | paused |
-  awaiting_user` and not simultaneously queued
+- every lane holder names a task in `running | pause_requested | paused |
+  awaiting_user`, targets the repository whose lane it holds, holds at most one
+  lane, and is not simultaneously queued
+- no task has an `activeRunId` without holding its repository's lane
 - `activeRunId` resolves to a run of that task in `running` or `interrupted`
 - at most one `open` question per task, and an open question implies
   `awaiting_user`
@@ -224,11 +226,28 @@ States: `queued | running | pause_requested | paused | awaiting_user |
 completed | failed | cancelled`. A **run** is one execution segment under one
 task-spec revision; every resume, answer, and approval mints a fresh `runId`.
 
-**One mutating job, globally.** Three mechanisms enforce it: `activeTaskId` is a
-single slot; `#submit` only emits `task.started` when the slot is free; and
-handoff is atomic — `#finishTask` and `#cancel` emit the next task's
-`task.started` *in the same transaction* as the terminal event. No scheduler
-tick, no race window.
+**One mutating job per repository.** The contended resource is the working tree,
+not the daemon: two agents in one checkout would overwrite each other, while
+agents in different checkouts cannot interact. So concurrency is bounded by a
+*lane* per repository rather than one global slot.
+
+Four mechanisms enforce it: `state.lanes` maps `repositoryId → taskId` and admits
+one holder per repository; `applyEvent` refuses a `task.started` whose lane is
+already owned; `assertStateInvariants` rejects any task holding a live run
+without its lane; and handoff is atomic — `#finishTask` and `#cancel` emit the
+next admissible task's `task.started` *in the same transaction* as the terminal
+event, via `#admitQueuedEvents`. No scheduler tick, no race window.
+
+A task holds its lane from `task.started` until a terminal state, so `paused` and
+`awaiting_user` tasks keep their repository reserved for their own resume —
+exactly as the single-slot design behaved. `snapshot.activeTaskId` remains the
+most recently started lane holder, which is why single-repository clients needed
+no changes; `snapshot.lanes` is the full picture.
+
+Each lane also gets its own coding agent. `CodingRunner` and the backend runners
+under it are single-task by construction (one child process, one session, one
+`#taskId`), so `CodingRunnerPool` keys a runner per repository and routes events
+by `event.taskId` instead of making those runners re-entrant.
 
 **Queue priority.** A task with `spec.codingProfileId === "fast"` appends to the
 end. Anything else inserts before the first queued fast task, so substantive

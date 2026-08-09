@@ -15,9 +15,10 @@ The integrated loop works end to end:
 > OMP / Codex / Claude session → evidence-gated completion → spoken brief and
 > inspectable artifacts
 
-It is local-first and runs one mutating coding job at a time. Conversation,
-status queries, safe steering, and unrelated queued work all remain available
-while coding runs.
+It is local-first and runs one mutating coding job per repository, so several
+registered repositories progress concurrently while no working tree ever has two
+agents in it. Conversation, status queries, safe steering, and unrelated queued
+work all remain available while coding runs.
 
 ## Verification
 

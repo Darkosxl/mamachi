@@ -132,9 +132,16 @@ drives a fake NDJSON stream end to end.
 
 **Difficulty: medium-high.**
 
-Two exist: `RealtimeBridge` (OpenAI Realtime, speech-to-speech) and
-`CascadeBridge` (ElevenLabs STT → OpenAI Responses → ElevenLabs TTS). A local
-engine, a different provider, or a text-only bridge all fit.
+Three exist: `RealtimeBridge` (OpenAI Realtime, speech-to-speech),
+`CascadeBridge` (ElevenLabs STT → OpenAI Responses → ElevenLabs TTS), and `grok`
+(xAI's Grok Voice Agent). A local engine, a different provider, or a text-only
+bridge all fit.
+
+If your provider implements OpenAI's Realtime protocol, you do **not** need a new
+bridge — that is how `grok` is integrated. Construct `RealtimeBridge` with
+`endpoint`, `model`, `voice`, `providerLabel`, and any small protocol-divergence
+flag (xAI needs `cumulativeInputTranscripts`), then add the engine id and the
+`activeVoice()` branch. Steps 2–4 below apply only to a genuinely new transport.
 
 Start at `packages/core/src/voice-bridge.ts` — it is pure contract and imports
 neither bridge.

@@ -9,8 +9,10 @@ agent — [Oh My Pi](https://www.npmjs.com/package/@oh-my-pi/pi-coding-agent),
 coding. A realtime speech model handles the conversation. A deterministic local
 daemon owns task state, permissions, and evidence. The two never mix.
 
-Everything runs on your Mac. Your source never leaves it except through the
-coding agent you already use, to the provider you already pay.
+Everything runs on your own machine. Your source never leaves it except through
+the coding agent you already use, to the provider you already pay. The full
+voice experience is the macOS menu-bar app; Windows and Linux get the same daemon
+driven by a [terminal client](#windows-and-linux-terminal-client).
 
 > **Status: pre-1.0.** The full loop works end to end and is dogfooded daily,
 > but there are no signed release binaries yet — you build it yourself.
@@ -63,9 +65,16 @@ Mamachi is what we reach for when we *don't* want to sit there:
 - **Dispatch without context-switching.** Describe a change out loud while
   reviewing something else. The task is queued against a pinned repository with
   an immutable identity; you keep your editor focus.
-- **Queue depth.** One mutating job runs at a time, globally, by design. Extra
-  requests stack up in a queue you can reorder by voice. Substantive coding work
-  automatically jumps ahead of queued research and lookup tasks.
+- **Queue depth.** One mutating job runs at a time *per repository*. Register
+  several repositories and their agents run concurrently; a second request
+  against a repository that is already busy stacks up in a queue you can reorder
+  by voice. Substantive coding work automatically jumps ahead of queued research
+  and lookup tasks.
+
+- **Several repositories at once.** `add`/*Add Repositories* registers each
+  checkout you want in play. Dispatch into each by name and they proceed in
+  parallel — including landing changes and opening a pull request in each one,
+  every publishing step still gated by its own approval card.
 - **Status without trace-reading.** "How's it going" returns phase, changed
   files, verification state, and evidence — derived from the event log, not from
   the model's memory of what it said earlier.
@@ -93,16 +102,17 @@ Near-term direction, roughly in order:
    notarization, icons, checksums, and a manual update policy are implemented;
    production-provider and fresh-machine acceptance remain release gates.
 2. **Editor-neutral clients.** The protocol is already editor-agnostic and
-   codegen'd; the VS Code extension is just the first consumer.
+   codegen'd; the VS Code extension and the terminal client are the first two
+   consumers. A native Windows voice client (audio capture, overlay) is still
+   open.
 3. **External-backend live steering.** Codex and Claude sessions persist and
    resume, but in-turn `askCoder` / `steer` / `followUp` remain OMP-only.
 4. **More backends and more engines.** Both are documented extension points —
    see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-Explicit non-goals: Windows/Linux clients, cloud workspaces, hosted accounts or
-billing, multiple simultaneous mutating jobs, automatic branches/commits/PRs,
-always-on background recording, and active reviewer agents that steer the coder
-behind your back.
+Explicit non-goals: cloud workspaces, hosted accounts or billing, *two agents
+mutating one working tree*, automatic branches/commits/PRs, always-on background
+recording, and active reviewer agents that steer the coder behind your back.
 
 ---
 
@@ -111,7 +121,7 @@ behind your back.
 | Path | What it is |
 |---|---|
 | `packages/protocol/` | Canonical JSON Schemas for every command and event, plus generated TypeScript and Swift bindings. Hand-written duplicate DTOs are prohibited. |
-| `packages/core/` | The Bun/TypeScript daemon: controller, SQLite event store, policy, evidence gate, observer, workspace guard, voice bridges, coding-agent runners. |
+| `packages/core/` | The Bun/TypeScript daemon: controller, SQLite event store, policy, evidence gate, observer, workspace guard, voice bridges, per-repository coding-agent runner pool, and the cross-platform terminal client. |
 | `apps/macos/` | SwiftUI menu-bar app: overlay, task drawer, audio, Keychain, onboarding, daemon supervision, packaging. |
 | `apps/vscode/` | VS Code extension for workspace identity and *explicit* editor context capture. |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [product requirements](docs/product-requirements.md), [status](docs/status.md). |
@@ -124,8 +134,9 @@ behind your back.
 - **Bun 1.3.14+**
 - **Swift 6.0 toolchain** (Xcode 16+) for the macOS app
 - At least one authenticated coding agent: `omp`, `codex`, or `claude`
-- An **OpenAI API key** for voice. The cascade engine additionally needs an
-  **ElevenLabs API key**.
+- A voice credential for whichever engine you pick: an **OpenAI API key** for
+  the `realtime` engine, an OpenAI **and** **ElevenLabs** key for `cascade`, or an
+  **xAI API key** for `grok`.
 
 Coding credentials are optional: Mamachi reuses your existing CLI logins and
 never copies their tokens.
@@ -156,6 +167,55 @@ There is also a scripted state-machine walkthrough with no providers attached:
 ```bash
 bun run demo
 ```
+
+### Work in several repositories at once
+
+Mamachi runs **one mutating agent per repository**, concurrently. The working
+tree is the contended resource, so two agents never share one checkout, while
+agents in different checkouts cannot interfere with each other.
+
+Register each repository you want in play — in the app under *Add Repositories*,
+or from the terminal client:
+
+```
+add ~/code/api
+add ~/code/web
+do ~/code/api Add a retry to the payments client
+do ~/code/web  Surface the retry state in the dashboard
+agents
+```
+
+Both dispatches start immediately in their own lanes. A second task aimed at a
+repository that is already busy queues behind that repository's agent and starts
+the moment it frees. Each repository lands its own changes and opens its own pull
+request; `git push` and `gh pr create` still raise an approval card per
+repository, so nothing is published without you.
+
+### Windows and Linux terminal client
+
+The daemon is portable Bun/TypeScript. Everything platform-bound lives in the
+macOS app (overlay, audio capture, Keychain, wake gesture) or behind the
+computer-control tools, which reject with `unsupported_platform` off macOS. So
+off-macOS you run the daemon and drive it in text mode:
+
+```bash
+bun run daemon      # in one terminal
+bun run client      # in another
+```
+
+The client speaks the same authenticated WebSocket protocol as the Swift app and
+needs no native audio stack. It finds the daemon through
+`MAMACHI_CONNECTION_PATH`, or `MAMACHI_PORT` plus `MAMACHI_TOKEN`. Type `help`
+for the command list. Voice input and the overlay remain macOS-only.
+
+### Choosing a voice engine
+
+`settings.update` selects the engine: `realtime` (OpenAI speech-to-speech),
+`cascade` (ElevenLabs STT → GPT-5.5 → ElevenLabs TTS), or `grok` (xAI's Grok
+Voice Agent, `grok-voice-latest`). Grok's realtime API is OpenAI-compatible, so
+it reuses the same bridge against `wss://api.x.ai/v1/realtime` with an
+`XAI_API_KEY`; override the model with `MAMACHI_GROK_MODEL` and the voice
+(`ara`, `rex`, `sal`, `eve`, `leo`) with `MAMACHI_GROK_VOICE`.
 
 ### Build and run the macOS app
 
@@ -220,8 +280,9 @@ Settings detects it and links straight to the relevant System Settings pane.
 1. You speak. The voice model collects intent — it never dispatches from
    hypotheticals or side conversation.
 2. `submit_task` creates a durable task pinned to a repository identity and
-   returns immediately. The coding agent starts independently; the voice model
-   stays free to talk.
+   returns immediately. It starts at once if that repository's lane is free,
+   otherwise it queues behind that repository's agent. The coding agent starts
+   independently; the voice model stays free to talk.
 3. Every tool the agent runs passes through a risk policy *before* it executes.
    Routine work proceeds; destructive, publishing, deploying, purchasing, or
    out-of-repository effects raise a visual approval card; credential access and
