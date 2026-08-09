@@ -7,30 +7,50 @@ import SwiftUI
 struct TaskDrawerView: View {
     let workspace: String
     let activeTask: TaskViewState?
+    /// Every agent holding a lane. One card each, so running four agents shows
+    /// four cards rather than only the most recently started one.
+    var activeTasks: [TaskViewState] = []
     let tasks: [TaskViewState]
     let queue: [String]
     let pendingContexts: [CapturedContextViewState]
     let attentionMessage: String?
     let hasPendingApproval: Bool
-    let onControlTask: (String) -> Void
+    /// Tasks whose own approval card is pending, used to gate each Resume button.
+    var taskIdsAwaitingApproval: Set<String> = []
+    /// (action, taskId) — a control must name its agent once several are running.
+    let onControlTask: (String, String) -> Void
     var onReorderQueue: ((_ taskId: String, _ offset: Int) -> Void)?
     var onRemoveQueued: ((_ taskId: String) -> Void)?
     var onRemoveContext: ((CapturedContextViewState) -> Void)?
 
-    /// The task whose facts are shown: the active one, else the most recent.
-    private var focusTask: TaskViewState? { activeTask ?? tasks.last }
+    /// Falls back to the single active task so callers that have not adopted
+    /// `activeTasks` keep rendering exactly as before.
+    private var displayedActiveTasks: [TaskViewState] {
+        if !activeTasks.isEmpty { return activeTasks }
+        return activeTask.map { [$0] } ?? []
+    }
+
+    /// The task whose detailed facts are shown. With several agents running,
+    /// facts belong to a specific card, so only disclose them when unambiguous.
+    private var focusTask: TaskViewState? {
+        if displayedActiveTasks.count > 1 { return nil }
+        return displayedActiveTasks.first ?? tasks.last
+    }
 
     private var historyTasks: [TaskViewState] {
-        tasks.filter { $0.isTerminal && $0.id != activeTask?.id }.reversed()
+        let live = Set(displayedActiveTasks.map(\.id))
+        return tasks.filter { $0.isTerminal && !live.contains($0.id) }.reversed()
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                if let task = activeTask {
-                    activeTaskCard(task)
-                } else {
+                if displayedActiveTasks.isEmpty {
                     idleCard
+                } else {
+                    ForEach(displayedActiveTasks) { task in
+                        activeTaskCard(task)
+                    }
                 }
                 if !pendingContexts.isEmpty {
                     contextSection
@@ -60,7 +80,7 @@ struct TaskDrawerView: View {
                 Image(systemName: task.state == "awaiting_user" ? "questionmark.bubble.fill" : "scope")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(Theme.brand)
-                SectionLabel("Current objective")
+                SectionLabel(displayedActiveTasks.count > 1 ? repositoryLabel(task) : "Current objective")
                 Spacer()
                 if let createdAt = task.createdAt, !task.isTerminal {
                     Text(createdAt, style: .relative)
@@ -118,10 +138,32 @@ struct TaskDrawerView: View {
                 blockerStrip(task.blockers)
             }
 
+            // With one agent the full fact sections render below; with several,
+            // each card carries its own compact summary instead.
+            if displayedActiveTasks.count > 1, !task.changedFiles.isEmpty {
+                Text("\(task.changedFiles.count) changed file\(task.changedFiles.count == 1 ? "" : "s")")
+                    .font(.system(size: 9.5, design: .rounded))
+                    .foregroundStyle(.tertiary)
+            }
+
             controlRow(task)
         }
         .padding(12)
         .glassCard()
+    }
+
+    /// Last path component of the repository, which is what tells two agents
+    /// apart at a glance.
+    private func repositoryLabel(_ task: TaskViewState) -> String {
+        let trimmed = task.repositoryId.hasSuffix("/") ? String(task.repositoryId.dropLast()) : task.repositoryId
+        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+    }
+
+    /// Resume is blocked only by *this* task's approval. Falls back to the
+    /// aggregate flag for single-agent callers that pass no per-task set.
+    private func blocksResume(_ task: TaskViewState) -> Bool {
+        if taskIdsAwaitingApproval.isEmpty { return hasPendingApproval }
+        return taskIdsAwaitingApproval.contains(task.id)
     }
 
     private func progressLine(_ task: TaskViewState) -> String? {
@@ -182,12 +224,12 @@ struct TaskDrawerView: View {
     private func controlRow(_ task: TaskViewState) -> some View {
         HStack(spacing: 8) {
             if task.state == "running" || task.state == "pause_requested" {
-                PillButton(title: "Pause", systemImage: "pause.fill") { onControlTask("pause") }
-            } else if (task.state == "paused" || task.state == "awaiting_user") && !hasPendingApproval {
-                PillButton(title: "Resume", systemImage: "play.fill") { onControlTask("resume") }
+                PillButton(title: "Pause", systemImage: "pause.fill") { onControlTask("pause", task.id) }
+            } else if (task.state == "paused" || task.state == "awaiting_user") && !blocksResume(task) {
+                PillButton(title: "Resume", systemImage: "play.fill") { onControlTask("resume", task.id) }
             }
             if !task.isTerminal {
-                PillButton(title: "Cancel", systemImage: "xmark") { onControlTask("cancel") }
+                PillButton(title: "Cancel", systemImage: "xmark") { onControlTask("cancel", task.id) }
             }
             Spacer()
         }

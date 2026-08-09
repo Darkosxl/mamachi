@@ -90,6 +90,12 @@ final class AppModel: ObservableObject {
         activeTasks.contains { $0.state == "awaiting_user" }
     }
 
+    /// Tasks with a pending approval card, so each agent's Resume button is
+    /// gated by its own approval rather than by any lane's.
+    var taskIdsAwaitingApproval: Set<String> {
+        Set(confirmations.filter { $0.state == "pending" }.map(\.taskId))
+    }
+
     /// A confirmation from any lane blocks that lane, so surface the first one
     /// rather than only the most recently started agent's.
     var pendingConfirmation: ConfirmationViewState? {
@@ -611,14 +617,50 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Prompts for a name, then adds a worktree for the focused repository.
+    func promptForWorktree() {
+        let alert = NSAlert()
+        alert.messageText = "Add a worktree"
+        alert.informativeText =
+            "A worktree is a second checkout of \(URL(filePath: workspace).lastPathComponent), "
+            + "so another agent can work on it at the same time. The name becomes the branch."
+        alert.addButton(withTitle: "Add Worktree")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "retry-logic"
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        addWorktree(named: field.stringValue)
+    }
+
+    /// Adds a git worktree for the focused repository and registers it, so that
+    /// one repository can host two agents at once without sharing a checkout.
+    func addWorktree(named name: String, repository: String? = nil) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var payload: [String: Any] = ["name": trimmed]
+        if let repository { payload["path"] = repository }
+        ipc.sendRequest(type: "workspace.createWorktree", payload: payload)
+    }
+
     /// Stops dispatching into a repository. Rejected by the daemon while an
     /// agent still holds that lane.
     func forgetWorkspace(_ path: String) {
         ipc.sendRequest(type: "workspace.forget", payload: ["path": path])
     }
 
+    /// Targets the most recently started agent. Kept for surfaces that only ever
+    /// show one agent (menu bar, collapsed pill).
     func controlActiveTask(_ action: String) {
         guard let task = activeTask else { return }
+        controlTask(action, taskId: task.id)
+    }
+
+    /// Controls one specific agent. With several lanes running, a control has to
+    /// name its task — otherwise the drawer's buttons would all act on whichever
+    /// agent happened to start last.
+    func controlTask(_ action: String, taskId: String) {
+        guard let task = tasks.first(where: { $0.id == taskId }) else { return }
         switch action {
         case "pause":
             sendCommand(
@@ -1027,6 +1069,7 @@ final class AppModel: ObservableObject {
                 state: state,
                 revision: revision,
                 objective: objective,
+                repositoryId: rawTask["repositoryId"] as? String ?? "",
                 terminalSummary: rawTask["terminalSummary"] as? String,
                 recentActivity: previous?.recentActivity
             )

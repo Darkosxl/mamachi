@@ -18,6 +18,9 @@ struct TaskViewState: Identifiable, Equatable {
     var state: String
     var revision: Int
     var objective: String
+    /// Absolute path of the repository this task is pinned to. Distinguishes
+    /// concurrent agents, which each own one repository lane.
+    var repositoryId: String = ""
     var terminalSummary: String?
     var recentActivity: String?
     // Display-only facts populated as richer domain events land. Defaulted so
