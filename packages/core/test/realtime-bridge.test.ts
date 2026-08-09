@@ -134,6 +134,7 @@ describe("RealtimeBridge", () => {
       "wait_for_user",
       "get_workspace",
       "list_agents",
+      "add_worktree",
       "list_coding_profiles",
       "capture_editor_context",
       "submit_task",

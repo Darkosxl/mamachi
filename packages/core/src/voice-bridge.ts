@@ -74,6 +74,9 @@ export interface VoiceBridge {
 export interface VoiceHostCallbacks {
   getWorkspace: () => string;
   getAvailableWorkspaces?: () => readonly string[];
+  /// Creates a git worktree for a registered repository and registers it, so a
+  /// second agent can work on that repository concurrently.
+  createWorktree?: (repositoryId: string | null, name: string) => Promise<{ path: string; branch: string }>;
   getCodingProfiles?: () => readonly string[];
   getComputerCapabilities?: () => readonly ComputerCapability[];
   getComputerConfirmationMode?: () => ComputerConfirmationMode;

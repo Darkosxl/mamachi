@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { gitLayout, gitWritableRoots } from "./worktree.ts";
 import type { ActionResult, DomainEvent } from "@mamachi/protocol";
 import type { EvidenceArtifact, ToolEvidenceInput } from "./artifact-store.ts";
 import type { TaskRecord } from "./domain.ts";
@@ -474,7 +475,15 @@ export class ExternalCliRunner {
     const route = resolveTaskRoute(task, this.#runtimeSettings);
     const model = modelForExternalBackend(this.#backend, route.modelPattern);
     const policyHook = this.#startPolicyHookServer(task);
-    const argv = this.#arguments(executable, model, task, this.#policyHookCommand());
+    // A commit-authorizing task in a linked worktree must be able to write the
+    // worktree's git directory *and* the main repository's shared store, both of
+    // which sit outside the working tree.
+    const writableGitRoots = taskAllowsGitMetadataWrite(task)
+      ? await gitLayout(task.repositoryId)
+          .then(gitWritableRoots)
+          .catch(() => [join(task.repositoryId, ".git")])
+      : [];
+    const argv = this.#arguments(executable, model, task, this.#policyHookCommand(), writableGitRoots);
     const environment = this.#processEnvironment();
     environment["MAMACHI_POLICY_URL"] = policyHook.url;
     environment["MAMACHI_POLICY_TOKEN"] = policyHook.token;
@@ -736,8 +745,10 @@ export class ExternalCliRunner {
     model: string | undefined,
     task: TaskRecord,
     policyHookCommand: string,
+    writableGitRoots: readonly string[] = [],
   ): string[] {
     const gitMetadataWriteAllowed = taskAllowsGitMetadataWrite(task);
+    const gitRoots = writableGitRoots.length > 0 ? writableGitRoots : [join(task.repositoryId, ".git")];
     if (this.#backend === "codex") {
       const hookConfig = [
         "{ matcher = \".*\", hooks = [",
@@ -755,7 +766,7 @@ export class ExternalCliRunner {
         "-c",
         'approval_policy="never"',
         ...(gitMetadataWriteAllowed
-          ? ["-c", `sandbox_workspace_write.writable_roots=[${JSON.stringify(join(task.repositoryId, ".git"))}]`]
+          ? ["-c", `sandbox_workspace_write.writable_roots=[${gitRoots.map((root) => JSON.stringify(root)).join(",")}]`]
           : []),
       ];
       if (this.#sessionId) {
@@ -776,7 +787,7 @@ export class ExternalCliRunner {
         "exec",
         "--json",
         ...policyArguments,
-        ...(gitMetadataWriteAllowed ? ["--add-dir", join(task.repositoryId, ".git")] : []),
+        ...(gitMetadataWriteAllowed ? gitRoots.flatMap((root) => ["--add-dir", root]) : []),
         "--skip-git-repo-check",
         ...(model ? ["--model", model] : []),
         "-",

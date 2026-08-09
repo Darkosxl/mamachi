@@ -69,6 +69,7 @@ const helpText = `Commands:
   repos                    list registered repositories and their agents
   add <path>               register a repository Mamachi may work in
   drop <path>              stop dispatching into a repository
+  worktree <name> [path]   add a git worktree so one repo gets a second agent
   focus <path>             move editor focus to a registered repository
   do [path] <objective>    dispatch a task (defaults to the focused repository)
   agents                   show one line per running agent
@@ -134,7 +135,7 @@ class CliClient {
         const taskId = payload["taskId"];
         if (typeof type !== "string" || !type.startsWith("task.")) return;
         if (type === "task.started" || type === "task.completed" || type === "task.failed") {
-          console.log(`\n[${type}] ${String(taskId).slice(0, 8)}`);
+          console.log(`\n[${type}] ${short(String(taskId))}`);
         }
         void this.refresh();
         return;
@@ -265,6 +266,25 @@ async function runCommand(client: CliClient, line: string): Promise<boolean> {
         const marker = path === client.workspace ? "*" : " ";
         console.log(`${marker} ${path}${lane ? `  [agent ${short(lane.taskId)}]` : "  [idle]"}`);
       }
+      return true;
+    }
+    case "worktree": {
+      const [worktreeName, maybePath] = rest;
+      if (!worktreeName) {
+        console.log("worktree needs a name");
+        return true;
+      }
+      const response = await client.request("workspace.createWorktree", {
+        name: worktreeName,
+        ...(maybePath ? { path: resolve(maybePath) } : {}),
+      });
+      if (!response.ok) {
+        console.log(`Rejected: ${response.error}`);
+        return true;
+      }
+      const created = response.result as { path: string; branch: string };
+      console.log(`Added worktree on branch ${created.branch}: ${created.path}`);
+      console.log(`Dispatch into it with: do ${created.path} <objective>`);
       return true;
     }
     case "add":

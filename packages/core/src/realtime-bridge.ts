@@ -137,6 +137,7 @@ export class RealtimeBridge implements VoiceBridge {
       },
     };
     if (options.getAvailableWorkspaces) host.getAvailableWorkspaces = options.getAvailableWorkspaces;
+    if (options.createWorktree) host.createWorktree = options.createWorktree;
     if (options.getCodingProfiles) host.getCodingProfiles = options.getCodingProfiles;
     if (options.getComputerCapabilities) host.getComputerCapabilities = options.getComputerCapabilities;
     if (options.getComputerConfirmationMode) host.getComputerConfirmationMode = options.getComputerConfirmationMode;

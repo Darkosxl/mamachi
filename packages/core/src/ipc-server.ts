@@ -26,6 +26,7 @@ import {
 } from "./editor-context-request.ts";
 import { MemoryStore, type MemoryFact, type MemoryScope } from "./memory-store.ts";
 import type { SensitiveFieldKey } from "./sensitive-field-codec.ts";
+import { createWorktree } from "./worktree.ts";
 
 interface ClientData {
   id: string;
@@ -42,6 +43,7 @@ interface RequestEnvelope {
     | "workspace.focus"
     | "workspace.register"
     | "workspace.forget"
+    | "workspace.createWorktree"
     | "editor.state"
     | "context.capture"
     | "context.remove"
@@ -126,6 +128,7 @@ function parseRequest(input: unknown): RequestEnvelope {
     "workspace.focus",
     "workspace.register",
     "workspace.forget",
+    "workspace.createWorktree",
     "editor.state",
     "context.capture",
     "context.remove",
@@ -226,6 +229,27 @@ export class MamachiIpcServer {
 
   get workspace(): string {
     return this.#workspace;
+  }
+
+  /// Creates a worktree for a registered repository and registers it as its own
+  /// lane. Shared by the `workspace.createWorktree` request and the
+  /// `add_worktree` voice tool.
+  async createRegisteredWorktree(
+    repositoryId: string | null,
+    name: string,
+    branch?: string,
+  ): Promise<{ path: string; branch: string; repository: string }> {
+    const repository = repositoryId ? realpathSync(repositoryId) : this.#workspace;
+    if (!this.#workspaces.has(repository)) {
+      throw new Error("A worktree can only be created for a registered workspace");
+    }
+    const created = await createWorktree(repository, name, {
+      ...(branch && branch.trim() ? { branch } : {}),
+    });
+    const path = realpathSync(created.path);
+    this.#workspaces.add(path);
+    this.emit("workspace.registered", { path, workspaces: this.workspaces });
+    return { path, branch: created.branch, repository };
   }
 
   /// Registered repositories, focused one first.
@@ -566,6 +590,29 @@ export class MamachiIpcServer {
         this.#workspaces.delete(path);
         this.emit("workspace.registered", { path, workspaces: this.workspaces });
         return { path, workspaces: this.workspaces };
+      }
+      case "workspace.createWorktree": {
+        // A linked worktree is a second working tree for one repository, so it
+        // becomes its own lane: this is how a single repository gets more than
+        // one concurrent agent without two of them sharing a checkout.
+        if (
+          !isObject(request.payload) ||
+          !hasOnlyKeys(request.payload, ["path", "name", "branch"]) ||
+          typeof request.payload["name"] !== "string"
+        ) {
+          throw new Error("workspace.createWorktree requires a name and an optional path and branch");
+        }
+        const branch = request.payload["branch"];
+        if (branch !== undefined && typeof branch !== "string") {
+          throw new Error("workspace.createWorktree branch must be a string");
+        }
+        const requestedPath = request.payload["path"];
+        const created = await this.createRegisteredWorktree(
+          typeof requestedPath === "string" ? requestedPath : null,
+          request.payload["name"],
+          typeof branch === "string" ? branch : undefined,
+        );
+        return { ...created, workspaces: this.workspaces };
       }
       case "editor.state": {
         if (

@@ -164,6 +164,21 @@ ${this.#host.getWorkspace()}
       },
       {
         type: "function",
+        name: "add_worktree",
+        description:
+          "Create a git worktree for a repository and register it, so a second agent can work on that same repository at the same time. Use this when the user wants parallel work in one repository. Name it after the work.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            repositoryId: { type: ["string", "null"] },
+            name: { type: "string", minLength: 1 },
+          },
+          required: ["repositoryId", "name"],
+        },
+      },
+      {
+        type: "function",
         name: "list_coding_profiles",
         description: "List coding profiles accepted by submit_task.",
         parameters: emptyParameters,
@@ -511,6 +526,34 @@ ${this.#host.getWorkspace()}
             (repositoryId) => !agents.some((agent) => agent.repositoryId === repositoryId),
           ),
         };
+      }
+      case "add_worktree": {
+        assertOnlyKeys(input, ["repositoryId", "name"], name);
+        const worktreeName = input["name"];
+        if (typeof worktreeName !== "string" || worktreeName.trim().length === 0) {
+          throw new Error("name must be a non-empty string");
+        }
+        const repositoryId = input["repositoryId"];
+        if (repositoryId !== null && typeof repositoryId !== "string") {
+          throw new Error("repositoryId must be a repository path or null");
+        }
+        if (!this.#host.createWorktree) {
+          return {
+            status: "rejected",
+            code: "worktree_unavailable",
+            explanation: "This daemon cannot create worktrees",
+          };
+        }
+        try {
+          const created = await this.#host.createWorktree(repositoryId, worktreeName);
+          return { status: "accepted", ...created };
+        } catch (error) {
+          return {
+            status: "rejected",
+            code: "worktree_failed",
+            explanation: error instanceof Error ? error.message : String(error),
+          };
+        }
       }
       case "list_coding_profiles":
         assertOnlyKeys(input, [], name);

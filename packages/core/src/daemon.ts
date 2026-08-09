@@ -226,6 +226,8 @@ const daemon = new MamachiIpcServer({
 const voiceCallbacks = {
   getWorkspace: () => daemon.workspace,
   getAvailableWorkspaces: () => daemon.workspaces,
+  createWorktree: (repositoryId: string | null, name: string) =>
+    daemon.createRegisteredWorktree(repositoryId, name),
   getCodingProfiles: () => ["auto", "primary", "fast"],
   getComputerCapabilities: () => runtimeSettings.computerCapabilities,
   getComputerConfirmationMode: () => runtimeSettings.computerConfirmationMode,
