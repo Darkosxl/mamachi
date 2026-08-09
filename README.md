@@ -191,6 +191,34 @@ the moment it frees. Each repository lands its own changes and opens its own pul
 request; `git push` and `gh pr create` still raise an approval card per
 repository, so nothing is published without you.
 
+**Two agents on one repository.** A lane is one *working tree*, so a git worktree
+is a second lane for the same repository — which is how you parallelise work in a
+single repo:
+
+```
+worktree retry-logic          # adds a worktree on a new branch, and registers it
+agents
+```
+
+In the app that is *Add Worktree…*, or say "spin up a second agent on this repo".
+Worktrees are created as siblings of the main checkout, never nested inside it.
+
+**One change across several repositories.** For work that spans repos — altering
+an API and updating the client that calls it — the voice tool
+`submit_linked_tasks` dispatches one task per repository under a shared change id.
+They run in parallel, each agent is told which sibling repositories belong to the
+same change so its pull request can reference them, and `get_link_group` reports
+whether the whole change has landed.
+
+**Concurrency budget.** Lanes stop two agents sharing a checkout, but every live
+agent is another coding process and another provider stream on one account, so
+total concurrency is capped (default 3, `MAMACHI_MAX_CONCURRENT_AGENTS`).
+Registering twenty repositories does not start twenty agents. The budget counts
+agents that are actually running: a task parked on an approval card keeps its lane
+but frees its budget, so queued work elsewhere proceeds. A transient provider rate
+limit is waited out and the run resumes, rather than failing a run you would have
+to redo.
+
 ### Windows and Linux terminal client
 
 The daemon is portable Bun/TypeScript. Everything platform-bound lives in the

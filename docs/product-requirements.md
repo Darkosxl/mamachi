@@ -38,7 +38,7 @@ This separation should make long coding tasks feel collaborative without allowin
 6. **Act naturally, gate by consequence.** Low-risk actions may proceed; ambiguous or consequential actions require confirmation.
 7. **Keep the source local.** Only provider-bound context leaves the machine.
 8. **Do not commandeer the workspace.** No automatic commits, branch switches, file locks, or overwriting pre-existing user work.
-9. **Prefer one clear execution path.** Mamachi runs one active mutating coding job per repository — the working tree is the contended resource — and never two in the same checkout.
+9. **Prefer one clear execution path.** Mamachi runs one active mutating coding job per working tree — the working tree is the contended resource — never two in the same checkout, and never more concurrent agents than the configured budget allows.
 10. **Preserve user intent.** Task revisions are explicit, versioned, and attributable.
 
 ## 4. Target user and release baseline

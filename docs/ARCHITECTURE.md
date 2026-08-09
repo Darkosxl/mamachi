@@ -226,10 +226,26 @@ States: `queued | running | pause_requested | paused | awaiting_user |
 completed | failed | cancelled`. A **run** is one execution segment under one
 task-spec revision; every resume, answer, and approval mints a fresh `runId`.
 
-**One mutating job per repository.** The contended resource is the working tree,
-not the daemon: two agents in one checkout would overwrite each other, while
+**One mutating job per working tree.** The contended resource is the working
+tree, not the daemon: two agents in one checkout would overwrite each other, while
 agents in different checkouts cannot interact. So concurrency is bounded by a
-*lane* per repository rather than one global slot.
+*lane* per checkout rather than one global slot.
+
+Lanes are keyed by `repositoryId`, which is an absolute path, so a git worktree is
+automatically its own lane — that is what lets one repository host several agents
+(`workspace.createWorktree`). One consequence needs care: in a linked worktree
+`.git` is a *file*, and a commit writes to the worktree's git directory and the
+main repository's shared store, both outside the tree. `gitWritableRoots` resolves
+both so a commit-authorizing task is not sandboxed out of committing.
+
+On top of lane exclusivity sits a **concurrency budget** (`maxConcurrentAgents`,
+default 3): every live agent is another child process and provider stream on one
+account, so registering twenty repositories must not start twenty agents. The
+budget counts only lanes with a live `activeRunId`. A `paused` or `awaiting_user`
+task keeps its lane reserved for its own resume but releases its budget, so
+`#admitQueuedEvents` is also called on the paths that end a run without ending the
+task — otherwise a handful of tasks parked on approval cards would stall the queue
+behind them.
 
 Four mechanisms enforce it: `state.lanes` maps `repositoryId → taskId` and admits
 one holder per repository; `applyEvent` refuses a `task.started` whose lane is

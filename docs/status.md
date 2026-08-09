@@ -15,17 +15,19 @@ The integrated loop works end to end:
 > OMP / Codex / Claude session → evidence-gated completion → spoken brief and
 > inspectable artifacts
 
-It is local-first and runs one mutating coding job per repository, so several
-registered repositories progress concurrently while no working tree ever has two
-agents in it. Conversation, status queries, safe steering, and unrelated queued
-work all remain available while coding runs.
+It is local-first and runs one mutating coding job per working tree, so several
+repositories — or several git worktrees of one repository — progress concurrently
+while no checkout ever has two agents in it. Total concurrency is capped
+independently of how many repositories are registered. Conversation, status
+queries, safe steering, and unrelated queued work all remain available while
+coding runs.
 
 ## Verification
 
 Reproduce with:
 
 ```bash
-bun run check                                      # 144 Bun + 48 Swift pass; no drift
+bun run check                                      # 165 Bun + 48 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
@@ -200,6 +202,8 @@ Each of these is a real, scoped piece of work. Contributions welcome — see
 | Unix-domain socket IPC | The design specifies a Unix socket with length-prefixed frames. Reality is a loopback TCP WebSocket with Bearer auth. Everything else in that section is implemented. |
 | ~20 catalogued events | `intent.updated`, `task.phaseChanged`, `plan.updated`, `step.*`, `decision.recorded`, `blocker.*`, `verification.*`, and the `voice.*` lifecycle events have no schema and no emitter. Phase is derived, not evented. |
 | Relational read models | Eight tables exist as DDL with zero readers and zero writers. Intent drafts have no implementation at all. |
+| Pull-request URL cross-linking | Linked tasks share a `linkGroupId` and each agent is told its sibling repositories, so pull requests reference the change and each other by name. Substituting the siblings' actual PR URLs would need a second pass after every sibling opens one. |
+| Rate-limit retry for OMP | The bounded retry-and-resume on a transient provider rate limit is implemented for the Codex and Claude runners. The embedded OMP runner surfaces provider errors through the SDK and still fails the run. |
 | External-backend steering | `askCoder`/`steer`/`followUp` return `false` for Codex and Claude; live steering is OMP-only. `steerCoder`/`followUpCoder` are wired in the daemon but no voice tool calls them. |
 | Login item and automatic updater | Neither exists. Updates are explicitly manual; the release path is versioned, signed, notarized, and checksummed. |
 
