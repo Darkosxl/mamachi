@@ -10,6 +10,7 @@ import type {
   ComputerControlResult,
 } from "./computer-control.ts";
 import type { TaskRecord } from "./domain.ts";
+import { crossReferenceComment } from "./pull-request.ts";
 import type {
   VoiceFunctionTool,
   VoiceToolHost,
@@ -255,6 +256,18 @@ ${this.#host.getWorkspace()}
         name: "get_link_group",
         description:
           "Report every repository in one coordinated cross-repository change, including which are done and which are blocked. Use this to answer whether a multi-repository change has fully landed.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: { linkGroupId: { type: "string", minLength: 1 } },
+          required: ["linkGroupId"],
+        },
+      },
+      {
+        type: "function",
+        name: "link_pull_requests",
+        description:
+          "Cross-reference the pull requests of a coordinated change, once at least two of its repositories have opened one. Dispatches a task that comments each pull request with links to its siblings; the comment is an external publication, so it still needs your approval.",
         parameters: {
           type: "object",
           additionalProperties: false,
@@ -749,10 +762,67 @@ ${this.#host.getWorkspace()}
             objective: task.spec.objective,
             summary: task.terminalSummary,
             pendingQuestion: task.pendingQuestion,
+            pullRequests: this.#host.getTaskFacts?.(task.id)?.pullRequests ?? [],
           })),
           // The change is only landed once every repository in it is done.
           complete: members.every((task) => task.state === "completed"),
           blocked: members.filter((task) => task.state === "awaiting_user").map((task) => task.id),
+        };
+      }
+      case "link_pull_requests": {
+        assertOnlyKeys(input, ["linkGroupId"], name);
+        const linkGroupId = requireString(input["linkGroupId"], "linkGroupId");
+        const withPullRequests = this.#host
+          .getSnapshot()
+          .tasks.filter((task) => task.spec.linkGroupId === linkGroupId)
+          .map((task) => ({ task, pullRequests: this.#host.getTaskFacts?.(task.id)?.pullRequests ?? [] }))
+          .filter((member) => member.pullRequests.length > 0);
+        // Cross-linking is only meaningful once at least two siblings have a
+        // pull request to point at.
+        if (withPullRequests.length < 2) {
+          return {
+            status: "rejected",
+            code: "not_enough_pull_requests",
+            explanation: `Change ${linkGroupId} has ${withPullRequests.length} repository with a recorded pull request; at least two are needed to cross-link.`,
+          };
+        }
+
+        const allUrls = withPullRequests.flatMap((member) => member.pullRequests);
+        const instructions = allUrls.map((url) => {
+          const siblings = allUrls.filter((candidate) => candidate !== url);
+          return `Comment on ${url} with:\n${crossReferenceComment(linkGroupId, siblings)}`;
+        });
+        // Dispatched as a task rather than performed here, so the comment passes
+        // through the same risk policy and approval card as any other publishing
+        // effect. `gh pr comment` takes a URL, so one repository can post them all
+        // and only one lane is occupied.
+        const hostRepository = withPullRequests[0]!.task.repositoryId;
+        const result = await this.#host.executeCommand({
+          id: Bun.randomUUIDv7(),
+          type: "task.submit",
+          actor: "voice",
+          expectedRevision: null,
+          payload: {
+            repositoryId: hostRepository,
+            objective: `Cross-reference the ${allUrls.length} pull requests of coordinated change ${linkGroupId} by commenting on each one with links to the others.`,
+            acceptanceCriteria: allUrls.map((url) => `${url} has a comment listing its sibling pull requests`),
+            constraints: [
+              // Phrased so `taskAllowsGitMetadataWrite` reads it as an explicit
+              // refusal, keeping this task in the no-commit sandbox.
+              "Do not commit or stage anything.",
+              "Only add comments to the pull requests listed below. Do not edit code, push, merge, or change any pull request's state.",
+              ...instructions,
+            ],
+            attachmentIds: [],
+            codingProfileId: "fast",
+            linkGroupId,
+          },
+        });
+        return {
+          status: result.status,
+          ...(result.status === "accepted" ? { taskId: result.taskId ?? null } : {}),
+          linkGroupId,
+          pullRequests: allUrls,
         };
       }
       case "get_task_status": {
@@ -1379,7 +1449,12 @@ ${this.#host.getWorkspace()}
       };
     }
     if (view === "changes") {
-      return { ...brief, changedFiles: facts?.changedFiles ?? [], recentActivity: facts?.recentActivity ?? [] };
+      return {
+        ...brief,
+        changedFiles: facts?.changedFiles ?? [],
+        pullRequests: facts?.pullRequests ?? [],
+        recentActivity: facts?.recentActivity ?? [],
+      };
     }
     if (view === "verification") {
       return {

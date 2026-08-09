@@ -135,4 +135,76 @@ describe("FactProjector", () => {
       events.close();
     }
   });
+
+  test("recovers pull-request URLs from recorded evidence, not from prose", () => {
+    const events = new EventStore();
+    const artifacts = new ArtifactStore();
+    try {
+      const controller = new TaskController(events, {
+        validateEvidence: (taskId, runId, evidenceIds) =>
+          artifacts.validateCompletion(taskId, runId, evidenceIds),
+      });
+      const submitted = controller.handle({
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: {
+          repositoryId: repository,
+          objective: "Open a pull request",
+          acceptanceCriteria: ["A pull request exists"],
+          constraints: [],
+          attachmentIds: [],
+          codingProfileId: null,
+        },
+      });
+      if (submitted.status !== "accepted" || !submitted.taskId) throw new Error("Task submission failed");
+      const taskId = submitted.taskId;
+      const runId = controller.snapshot().tasks[0]?.activeRunId;
+      if (!runId) throw new Error("Task has no active run");
+      const projector = new FactProjector(artifacts);
+
+      // Before anything runs there is no pull request to report.
+      expect(projector.project(controller.snapshot()).activeTask?.pullRequests).toEqual([]);
+
+      // `gh pr create` prints the URL, and that output lands in evidence.
+      const artifact = artifacts.recordToolEvidence({
+        taskId,
+        runId,
+        repository,
+        toolCallId: "call-pr",
+        toolName: "bash",
+        input: { command: "gh pr create --fill" },
+        result: "https://github.com/acme/api/pull/42\n",
+        isError: false,
+      });
+      const projected = controller.recordArtifact(artifact.id, taskId, artifact);
+      if (projected.status !== "accepted") throw new Error("Artifact projection failed");
+
+      expect(projector.project(controller.snapshot()).activeTask?.pullRequests).toEqual([
+        "https://github.com/acme/api/pull/42",
+      ]);
+
+      // A failed attempt records no URL, so an unopened pull request is never
+      // reported as opened.
+      const failed = artifacts.recordToolEvidence({
+        taskId,
+        runId,
+        repository,
+        toolCallId: "call-pr-2",
+        toolName: "bash",
+        input: { command: "gh pr create --fill" },
+        result: "pull request create failed: no commits between main and feature",
+        isError: true,
+      });
+      const projectedFailure = controller.recordArtifact(failed.id, taskId, failed);
+      if (projectedFailure.status !== "accepted") throw new Error("Artifact projection failed");
+      expect(projector.project(controller.snapshot()).activeTask?.pullRequests).toEqual([
+        "https://github.com/acme/api/pull/42",
+      ]);
+    } finally {
+      events.close();
+      artifacts.close();
+    }
+  });
 });

@@ -1,5 +1,6 @@
 import type { ArtifactStore, ObserverInterpretation } from "./artifact-store.ts";
 import type { ControllerSnapshot, TaskRecord } from "./domain.ts";
+import { extractPullRequestUrlsDeep } from "./pull-request.ts";
 
 export type TaskPhase =
   | "queued"
@@ -32,6 +33,9 @@ export interface TaskFacts {
   implementationState: ImplementationState;
   verificationState: VerificationState;
   changedFiles: string[];
+  /// Pull requests this task actually opened, recovered from recorded evidence
+  /// rather than from a model claiming one exists.
+  pullRequests: string[];
   verificationSummaries: string[];
   recentActivity: FactActivity[];
   evidenceIds: string[];
@@ -86,6 +90,15 @@ export class FactProjector {
       })
       .filter((path, index, paths) => paths.indexOf(path) === index);
     const latestEvidence = evidence.at(-1);
+    // `gh pr create` prints the URL, which reaches evidence through the tool
+    // result and the run summary.
+    const pullRequests = [
+      ...evidence.flatMap((artifact) => [
+        ...extractPullRequestUrlsDeep(artifact.payload),
+        ...extractPullRequestUrlsDeep(artifact.summary),
+      ]),
+      ...extractPullRequestUrlsDeep(task.terminalSummary),
+    ].filter((url, index, urls) => urls.indexOf(url) === index);
     const implementationState: ImplementationState =
       task.state === "completed"
         ? "complete"
@@ -126,6 +139,7 @@ export class FactProjector {
       implementationState,
       verificationState,
       changedFiles,
+      pullRequests,
       verificationSummaries: verificationAfterChange.slice(-5).map((artifact) => artifact.summary),
       recentActivity: evidence.slice(-8).map((artifact) => ({
         artifactId: artifact.id,

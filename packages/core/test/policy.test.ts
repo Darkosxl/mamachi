@@ -16,6 +16,9 @@ describe("assessToolCall", () => {
       "gh pr create --fill",
       "gh pr merge 42 --squash",
       "glab mr create --title Fix",
+      // Commenting on a pull request publishes text to an external service too.
+      "gh pr comment https://github.com/o/r/pull/7 --body linked",
+      "gh issue create --title Bug",
     ]) {
       expect(assessToolCall("bash", { command }, repository)).toMatchObject({
         tier: "visual_approval",
