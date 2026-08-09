@@ -106,7 +106,7 @@ console.log(
   JSON.stringify(
     {
       sequence: snapshot.seq,
-      activeTaskId: snapshot.activeTaskId,
+      activeTaskIds: snapshot.activeTaskIds,
       queue: snapshot.queue,
       tasks: snapshot.tasks.map((task) => ({
         id: task.id,

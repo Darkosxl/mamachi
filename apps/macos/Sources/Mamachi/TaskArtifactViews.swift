@@ -69,6 +69,9 @@ struct RepositoryChip: View {
 struct CodingStatusChip: View {
     let task: TaskViewState?
     var queueCount = 0
+    /// Number of agents running right now; > 1 means the label describes the
+    /// focused agent only.
+    var agentCount = 1
 
     private var color: Color {
         guard let task else { return .secondary }
@@ -77,11 +80,13 @@ struct CodingStatusChip: View {
 
     private var label: String {
         guard let task else { return "Coder idle" }
+        let state: String
         switch task.state {
-        case "awaiting_user": return "Needs your input"
-        case "running": return task.phase.map { "Coding · \($0)" } ?? "Coding"
-        default: return "Coder \(task.state.replacingOccurrences(of: "_", with: " "))"
+        case "awaiting_user": state = "Needs your input"
+        case "running": state = task.phase.map { "Coding · \($0)" } ?? "Coding"
+        default: state = "Coder \(task.state.replacingOccurrences(of: "_", with: " "))"
         }
+        return agentCount > 1 ? "\(task.repositoryName) · \(state)" : state
     }
 
     var body: some View {
@@ -94,6 +99,11 @@ struct CodingStatusChip: View {
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(task == nil ? .secondary : .primary)
                 .lineLimit(1)
+            if agentCount > 1 {
+                Text("\(agentCount) agents")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.brand)
+            }
             if queueCount > 0 {
                 Text("+\(queueCount) queued")
                     .font(.system(size: 9, weight: .semibold, design: .rounded))

@@ -208,8 +208,9 @@ passes `artifact.id` as the signal id, so an artifact can never double-record.
 `assertStateInvariants` after **every** event:
 
 - no duplicate queue ids; every queued id exists and is `queued`
-- `activeTaskId`, if set, names a task in `running | pause_requested | paused |
-  awaiting_user` and not simultaneously queued
+- every `lanes` entry names a task in `running | pause_requested | paused |
+  awaiting_user`, targeting that exact repository, and not simultaneously queued
+- one task never holds two lanes, and a task with an `activeRunId` owns its lane
 - `activeRunId` resolves to a run of that task in `running` or `interrupted`
 - at most one `open` question per task, and an open question implies
   `awaiting_user`
@@ -224,15 +225,25 @@ States: `queued | running | pause_requested | paused | awaiting_user |
 completed | failed | cancelled`. A **run** is one execution segment under one
 task-spec revision; every resume, answer, and approval mints a fresh `runId`.
 
-**One mutating job, globally.** Three mechanisms enforce it: `activeTaskId` is a
-single slot; `#submit` only emits `task.started` when the slot is free; and
-handoff is atomic — `#finishTask` and `#cancel` emit the next task's
-`task.started` *in the same transaction* as the terminal event. No scheduler
-tick, no race window.
+**One mutating agent per repository, many repositories at once.**
+`ControllerState.lanes` maps `repositoryId → taskId`. A repository's working
+tree is owned by one task from `task.started` until that task is terminal;
+pausing does **not** release the lane, because a paused agent still holds
+uncommitted work in that tree. Three mechanisms enforce it: `applyEvent`
+refuses a `task.started`/`task.resumed` whose lane is held by another task;
+`#submit` only emits `task.started` when `laneOwner(repositoryId)` is free; and
+handoff is atomic — `#finishTask` and `#cancel` emit the next queued task
+*for that repository* in the same transaction as the terminal event. No
+scheduler tick, no race window.
+
+Same-repository parallelism is deliberately absent: two agents in one working
+tree would race on the same files, and `WorkspaceGuard` fingerprints a tree, not
+a task. Isolating them would require a worktree per agent.
 
 **Queue priority.** A task with `spec.codingProfileId === "fast"` appends to the
 end. Anything else inserts before the first queued fast task, so substantive
-coding work jumps ahead of research and lookups.
+coding work jumps ahead of research and lookups. Queue order is global; when a
+lane frees, it takes the first queued task targeting that repository.
 
 **Pause is two-phase, never preemptive.** `task.requestPause` →
 `pause_requested`. The runner keeps going until a safe tool boundary, signals
@@ -247,10 +258,11 @@ confirmation at the current revision (`confirmation_pending`) exists. If a
 workspace conflict is open, resuming emits `workspace.conflictResolved` first —
 resuming *is* the reconciliation act, and it is recorded.
 
-**Recovery.** `recoverAfterRestart` emits, in one transaction: `run.interrupted`,
-then `coder.recoveryBoundary {unknownToolCall: true}` if a coding session was
-bound, then `task.paused {reason: "recovery requires explicit resume"}`. Nothing
-resumes implicitly and no in-flight tool call is ever replayed.
+**Recovery.** `recoverAfterRestart` emits, in one transaction and for **every**
+lane that was mid-run: `run.interrupted`, then `coder.recoveryBoundary
+{unknownToolCall: true}` if a coding session was bound, then `task.paused
+{reason: "recovery requires explicit resume"}`. Nothing resumes implicitly and
+no in-flight tool call is ever replayed.
 
 ### 4.6 Persistence
 
@@ -491,11 +503,20 @@ consumers; nothing calls them to "start work".
 
 ### 5.2 Dispatch
 
-`CodingRunner` holds `Record<CodingBackend, CodingBackendRunner>`, built eagerly
-— all backends live for the whole daemon lifetime, one is `#activeBackend`.
-On `task.started`/`task.resumed`, a task with a persisted
-`codingSession.backend` **pins** to it; otherwise `RuntimeSettings.codingBackend`
-decides. A task never silently migrates between backends or accounts.
+`CodingRunner` is a **lane manager**: `Map<taskId, {backend, runner}>`. Runners
+hold single-task state (child process, coding session, `WorkspaceGuard`
+fingerprint), so concurrency comes from instantiating one runner per task rather
+than from sharing a backend singleton.
+
+A lane opens on `task.started`/`task.resumed` and lives until the task is
+terminal, so a pause/resume cycle keeps the same agent session. At lane creation
+a task with a persisted `codingSession.backend` **pins** to it; otherwise
+`RuntimeSettings.codingBackend` decides. A task never silently migrates between
+backends or accounts. `askCoder`/`steer`/`followUp` address a lane by `taskId`
+and return `false` when no such agent is live.
+
+Two lanes never share a working tree because the controller allows at most one
+active task per repository ([§4.5](#45-task-lifecycle)).
 
 ### 5.3 Embedded OMP (`omp-runner.ts`)
 

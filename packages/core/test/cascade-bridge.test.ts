@@ -206,7 +206,7 @@ function bridgeFor(
 ): CascadeBridge {
   const snapshot: ControllerSnapshot = {
     seq: 0,
-    activeTaskId: null,
+    activeTaskIds: [],
     queue: [],
     tasks: [],
     runs: [],
@@ -274,7 +274,7 @@ describe("CascadeBridge", () => {
       getWorkspace: () => "/tmp/mamachi-workspace",
       getSnapshot: (): ControllerSnapshot => ({
         seq: 0,
-        activeTaskId: null,
+        activeTaskIds: [],
         queue: [],
         tasks: [],
         runs: [],

@@ -63,9 +63,12 @@ Mamachi is what we reach for when we *don't* want to sit there:
 - **Dispatch without context-switching.** Describe a change out loud while
   reviewing something else. The task is queued against a pinned repository with
   an immutable identity; you keep your editor focus.
-- **Queue depth.** One mutating job runs at a time, globally, by design. Extra
-  requests stack up in a queue you can reorder by voice. Substantive coding work
-  automatically jumps ahead of queued research and lookup tasks.
+- **One agent per repository, several at once.** Each repository runs at most
+  one mutating agent, so two agents never race in the same working tree — but
+  different repositories run in parallel, and you can talk to any of them.
+  Requests for a busy repository stack up in a queue you can reorder by voice.
+  Substantive coding work automatically jumps ahead of queued research and
+  lookup tasks.
 - **Status without trace-reading.** "How's it going" returns phase, changed
   files, verification state, and evidence — derived from the event log, not from
   the model's memory of what it said earlier.
