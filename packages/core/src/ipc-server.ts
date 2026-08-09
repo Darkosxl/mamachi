@@ -82,6 +82,8 @@ export interface IpcServerOptions {
   initialWorkspace?: string;
   encryptionKey?: SensitiveFieldKey;
   editorContextTimeoutMs?: number;
+  /// Most agents allowed to run at once across all repositories.
+  maxConcurrentAgents?: number;
   hooks?: DaemonHooks;
 }
 
@@ -190,6 +192,7 @@ export class MamachiIpcServer {
     this.#controller = new TaskController(this.#store, {
       validateEvidence: (taskId, runId, evidenceIds) =>
         this.#artifacts.validateCompletion(taskId, runId, evidenceIds),
+      ...(options.maxConcurrentAgents ? { maxConcurrentAgents: options.maxConcurrentAgents } : {}),
     });
 
     this.#server = Bun.serve<ClientData>({

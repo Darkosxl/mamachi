@@ -36,7 +36,14 @@ export interface ControllerOptions {
   now?: () => string;
   assessTool?: ToolPolicyAssessor;
   validateEvidence?: CompletionEvidenceValidator;
+  /// Most agents allowed to run at once, across all repositories. Lanes already
+  /// stop two agents sharing a checkout; this bounds total load, because each
+  /// live agent is another coding process and another provider stream on one
+  /// account. Registering twenty repositories should not start twenty agents.
+  maxConcurrentAgents?: number;
 }
+
+export const defaultMaxConcurrentAgents = 3;
 
 export class TaskController {
   readonly #store: EventStore;
@@ -44,6 +51,7 @@ export class TaskController {
   readonly #now: () => string;
   readonly #assessTool: ToolPolicyAssessor;
   readonly #validateEvidence: CompletionEvidenceValidator;
+  readonly #maxConcurrentAgents: number;
   #state: ControllerState;
 
   constructor(store: EventStore, options: ControllerOptions = {}) {
@@ -51,6 +59,7 @@ export class TaskController {
     this.#createId = options.createId ?? (() => Bun.randomUUIDv7());
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#assessTool = options.assessTool ?? assessToolCall;
+    this.#maxConcurrentAgents = Math.max(1, options.maxConcurrentAgents ?? defaultMaxConcurrentAgents);
     this.#validateEvidence =
       options.validateEvidence ??
       (() => ({
@@ -103,7 +112,12 @@ export class TaskController {
           task,
           task.activeRunId,
         );
-        return this.#accept([event], task.id);
+        // The paused agent keeps its lane but releases its budget, so queued work
+        // elsewhere can start now rather than waiting for an unrelated finish.
+        return this.#accept(
+          [event, ...this.#admitQueuedEvents(signalId, this.#state.queue, { releasingRuns: [task.id] })],
+          task.id,
+        );
       },
     );
 
@@ -146,7 +160,10 @@ export class TaskController {
           task.activeRunId,
           "coder",
         );
-        return this.#accept([event], task.id);
+        return this.#accept(
+          [event, ...this.#admitQueuedEvents(questionId, this.#state.queue, { releasingRuns: [task.id] })],
+          task.id,
+        );
       },
     );
     for (const event of execution.events) applyEvent(this.#state, event);
@@ -325,7 +342,12 @@ export class TaskController {
         );
         return {
           result: { status: "confirmation_required", confirmationId, summary: assessment.summary },
-          events: [policyEvent, requested, awaiting],
+          events: [
+            policyEvent,
+            requested,
+            awaiting,
+            ...this.#admitQueuedEvents(signalId, this.#state.queue, { releasingRuns: [current.id] }),
+          ],
         };
       },
     );
@@ -411,7 +433,10 @@ export class TaskController {
           task,
           runId,
         );
-        return this.#accept([conflict, awaiting], task.id);
+        return this.#accept(
+          [conflict, awaiting, ...this.#admitQueuedEvents(signalId, this.#state.queue, { releasingRuns: [task.id] })],
+          task.id,
+        );
       },
     );
     for (const event of execution.events) applyEvent(this.#state, event);
@@ -558,7 +583,7 @@ export class TaskController {
     );
     events.push(
       ...this.#admitQueuedEvents(command.id, pendingQueue, {
-        [taskId]: spec.repositoryId,
+        extraTasks: { [taskId]: spec.repositoryId },
       }),
     );
 
@@ -731,8 +756,7 @@ export class TaskController {
         ...this.#admitQueuedEvents(
           command.id,
           this.#state.queue.filter((queuedId) => queuedId !== task.id),
-          {},
-          [task.repositoryId],
+          { freeing: [task.repositoryId] },
         ),
       );
     }
@@ -811,7 +835,10 @@ export class TaskController {
       task,
       lastRunId,
     );
-    return this.#accept([resolved, paused], task.id);
+    return this.#accept(
+      [resolved, paused, ...this.#admitQueuedEvents(command.id, this.#state.queue, { releasingRuns: [task.id] })],
+      task.id,
+    );
   }
 
   #finishTask(
@@ -857,7 +884,7 @@ export class TaskController {
         }
         const events: NewDomainEvent[] = [finished];
         events.push(
-          ...this.#admitQueuedEvents(signalId, this.#state.queue, {}, [task.repositoryId]),
+          ...this.#admitQueuedEvents(signalId, this.#state.queue, { freeing: [task.repositoryId] }),
         );
         return this.#accept(events, task.id);
       },
@@ -876,14 +903,35 @@ export class TaskController {
   #admitQueuedEvents(
     correlationId: string,
     queue: readonly string[],
-    extraTasks: Readonly<Record<string, string>> = {},
-    freeing: readonly string[] = [],
+    options: {
+      /// Tasks created by this same decision, absent from `#state`.
+      extraTasks?: Readonly<Record<string, string>>;
+      /// Repositories whose lane is released by earlier events in this decision.
+      freeing?: readonly string[];
+      /// Tasks whose run ends in this decision — they keep their lane but stop
+      /// consuming budget, so their `activeRunId` must be ignored.
+      releasingRuns?: readonly string[];
+    } = {},
   ): NewDomainEvent<"task.started">[] {
+    const extraTasks = options.extraTasks ?? {};
+    const freeing = options.freeing ?? [];
+    const releasingRuns = new Set(options.releasingRuns ?? []);
     const occupied = new Map(this.#state.lanes);
     for (const repositoryId of freeing) occupied.delete(repositoryId);
 
+    // The budget counts agents with a *live run*. Paused and awaiting-user tasks
+    // still hold their lane, but their process is gone, so they must not consume
+    // budget — otherwise a few tasks parked on approval cards would stall the
+    // queue behind them.
+    let liveAgents = 0;
+    for (const taskId of occupied.values()) {
+      if (releasingRuns.has(taskId)) continue;
+      if (this.#state.tasks.get(taskId)?.activeRunId) liveAgents += 1;
+    }
+
     const events: NewDomainEvent<"task.started">[] = [];
     for (const queuedTaskId of queue) {
+      if (liveAgents >= this.#maxConcurrentAgents) break;
       const known = this.#state.tasks.get(queuedTaskId);
       const repositoryId = known?.repositoryId ?? extraTasks[queuedTaskId];
       if (!repositoryId || occupied.has(repositoryId)) continue;
@@ -898,6 +946,7 @@ export class TaskController {
         ),
       );
       occupied.set(repositoryId, queuedTaskId);
+      liveAgents += 1;
     }
     return events;
   }

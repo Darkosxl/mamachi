@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { gitLayout, gitWritableRoots } from "./worktree.ts";
+import { defaultRateLimitDelaysMs, isTransientRateLimit, rateLimitDelayMs } from "./rate-limit.ts";
 import type { ActionResult, DomainEvent } from "@mamachi/protocol";
 import type { EvidenceArtifact, ToolEvidenceInput } from "./artifact-store.ts";
 import type { TaskRecord } from "./domain.ts";
@@ -50,6 +51,8 @@ export interface ExternalCliRunnerOptions {
   executable?: string;
   workspaceGuard?: WorkspaceGuard;
   runtimeSettings?: RuntimeSettings;
+  /// Test seam; production uses `defaultRateLimitDelaysMs`.
+  rateLimitDelaysMs?: readonly number[];
 }
 
 interface CliProcess {
@@ -329,6 +332,8 @@ export class ExternalCliRunner {
   readonly #evidenceIds: string[] = [];
   readonly #pendingQuestionAnswers = new Map<string, string>();
   #policyServer: PolicyHookServer | null = null;
+  /// Retries already spent on provider rate limits for the current task.
+  #rateLimitAttempts = 0;
   readonly #authorizedToolIds = new Set<string>();
   readonly #authorizedEffects = new Map<string, number>();
 
@@ -421,6 +426,7 @@ export class ExternalCliRunner {
         ? task.codingSession.id
         : null;
     this.#evidenceIds.length = 0;
+    if (!resumed) this.#rateLimitAttempts = 0;
     await this.#workspaceGuard.start(task.id, task.activeRunId, task.repositoryId);
     if (this.#sessionId && this.#options.onSessionBound) {
       const binding = await this.#options.onSessionBound(
@@ -561,6 +567,29 @@ export class ExternalCliRunner {
       const error = this.#resultError ?? (exitCode === 0 ? null : stderr || `${this.#backend} exited with code ${exitCode}`);
       await this.#recordTurnEvidence(task, turnId, turn.changedFiles, error);
       if (error) {
+        // A rate limit is transient, and failing here would throw away a run the
+        // user then has to redo. Wait and resume the same session instead.
+        const delays = this.#options.rateLimitDelaysMs ?? defaultRateLimitDelaysMs;
+        if (isTransientRateLimit(error) && this.#rateLimitAttempts < delays.length) {
+          const waitMs = rateLimitDelayMs(this.#rateLimitAttempts, error, delays);
+          this.#rateLimitAttempts += 1;
+          this.#options.emit("coder.rate_limited", {
+            taskId: task.id,
+            backend: this.#backend,
+            attempt: this.#rateLimitAttempts,
+            maxAttempts: delays.length,
+            waitMs,
+          });
+          this.#process = null;
+          await Bun.sleep(waitMs);
+          // The task may have been cancelled, paused or superseded while waiting.
+          if (generation !== this.#generation || this.#taskId !== task.id) return;
+          const current = this.#options.getTask(task.id);
+          if (!current || (current.state !== "running" && current.state !== "pause_requested")) return;
+          this.#workspaceGuard.finish();
+          void this.#startTask(task.id, true);
+          return;
+        }
         await this.#fail(task, this.#actionableError(error));
         return;
       }
