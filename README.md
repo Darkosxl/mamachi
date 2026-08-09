@@ -132,7 +132,7 @@ recording, and active reviewer agents that steer the coder behind your back.
 | `packages/core/` | The Bun/TypeScript daemon: controller, SQLite event store, policy, evidence gate, observer, workspace guard, voice bridges, per-repository coding-agent runner pool, and the cross-platform terminal client. |
 | `apps/macos/` | SwiftUI menu-bar app: overlay, task drawer, audio, Keychain, onboarding, daemon supervision, packaging. |
 | `apps/vscode/` | VS Code extension for workspace identity and *explicit* editor context capture. |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [product requirements](docs/product-requirements.md), [status](docs/status.md), [live provider tests](docs/live-provider-tests.md). |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [product requirements](docs/product-requirements.md), [status](docs/status.md), [multi-agent changes](docs/multi-agent-changes.md), [live provider tests](docs/live-provider-tests.md). |
 
 ---
 
