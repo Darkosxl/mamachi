@@ -238,6 +238,24 @@ automatically its own lane — that is what lets one repository host several age
 main repository's shared store, both outside the tree. `gitWritableRoots` resolves
 both so a commit-authorizing task is not sandboxed out of committing.
 
+**Read-only tasks are scheduled outside the lanes.** A lookup that only reads can
+safely run beside the agent that is writing, so `spec.mode === "read_only"` claims
+no lane and is tracked in `state.readOnlyRuns` against its own budget
+(`maxConcurrentReadOnlyAgents`, default 2). Keeping the budgets separate is
+deliberate: answering "what does this module do" must never be blocked by the
+coding work it is about, and a burst of lookups must never starve the coder.
+
+The safety of that concurrency rests entirely on read-only actually being
+read-only, so it is enforced in `assessToolCall`, not by the prose constraint the
+lookup's spec also carries. A read-only task gets exactly the automatic,
+non-mutating subset; anything that writes, publishes, deploys or reaches outside
+the repository is **rejected**, never raised as an approval card, because a user
+cannot meaningfully approve a second agent writing the tree the first is editing.
+`toolMayMutate` is shared with the workspace guard so policy and write attribution
+cannot disagree about what counts as a write. The runner pool keys these tasks by
+task id rather than repository, since sharing the lane's runner would tear down the
+coding agent's own child process.
+
 **Steering an external backend.** OMP is embedded, so `steer` injects into the
 live session mid-turn. Codex and Claude are driven non-interactively: each process
 reads its prompt from stdin once, and neither CLI's hook contract carries text

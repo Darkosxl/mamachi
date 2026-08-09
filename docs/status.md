@@ -27,7 +27,7 @@ coding runs.
 Reproduce with:
 
 ```bash
-bun run check                                      # 179 Bun + 48 Swift pass; no drift
+bun run check                                      # 191 Bun + 48 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
@@ -88,6 +88,12 @@ is exercised manually and is **not** covered by automated tests.
   coder answer not grounded verbatim in the current user turn.
 - Equivalent in-flight research is deduplicated; substantive coding work is
   ordered ahead of queued fast/research tasks.
+- Read-only tasks (`spec.mode === "read_only"`) hold no repository lane, so a
+  lookup or question runs concurrently with that repository's coding agent under
+  its own budget. The restriction is enforced by the risk policy — writes,
+  publication, deployment and out-of-repository access are rejected, not gated —
+  because two agents writing one working tree is what lanes exist to prevent.
+  Write detection is shared with the workspace guard so the two cannot drift.
 - Provider keys, the encryption key, and the IPC token are consumed and removed
   before child spawn; the external runner strips the known secret set again.
 

@@ -1,5 +1,6 @@
 import type { DomainEvent } from "@mamachi/protocol";
 import { CodingRunner, type CodingRunnerOptions } from "./coding-runner.ts";
+import { isReadOnlyTask } from "./domain.ts";
 import { defaultRuntimeSettings, type RuntimeSettings } from "./model-router.ts";
 import type { EditorDocumentState } from "./workspace-guard.ts";
 
@@ -12,6 +13,10 @@ import type { EditorDocumentState } from "./workspace-guard.ts";
 /// per-repository rule. Two agents therefore never share a runner, a child
 /// process, or a working tree.
 ///
+/// A read-only lookup runs *beside* its repository's mutating agent, so it cannot
+/// share that repository's runner — it is keyed by task instead, and its runner is
+/// disposed when the task ends so these do not accumulate.
+///
 /// The surface matches `CodingRunner` so the daemon wires it in unchanged.
 export class CodingRunnerPool {
   readonly #options: CodingRunnerOptions;
@@ -23,7 +28,8 @@ export class CodingRunnerPool {
     this.#runtimeSettings = options.runtimeSettings ?? defaultRuntimeSettings;
   }
 
-  /// Repositories that currently have an agent instantiated.
+  /// Pool keys with an agent instantiated: repository paths for mutating lanes,
+  /// `read-only:<taskId>` for concurrent lookups.
   get repositories(): string[] {
     return [...this.#runners.keys()];
   }
@@ -60,6 +66,13 @@ export class CodingRunnerPool {
           ? this.#ensureRunnerForTask(event.taskId)
           : this.#runnerForTask(event.taskId);
       runner?.handleEvents([event]);
+      if (
+        event.type === "task.completed" ||
+        event.type === "task.failed" ||
+        event.type === "task.cancelled"
+      ) {
+        this.#retireReadOnlyRunner(event.taskId);
+      }
     }
   }
 
@@ -69,22 +82,37 @@ export class CodingRunnerPool {
     await Promise.all(runners.map((runner) => runner.dispose()));
   }
 
-  #repositoryOf(taskId: string): string | null {
-    return this.#options.getTask(taskId)?.repositoryId ?? null;
+  /// Pool key: a mutating task shares its repository's runner; a read-only task
+  /// gets its own, because it runs concurrently with that repository's agent.
+  #keyForTask(taskId: string): string | null {
+    const task = this.#options.getTask(taskId);
+    if (!task) return null;
+    return isReadOnlyTask(task) ? `read-only:${task.id}` : task.repositoryId;
   }
 
   #runnerForTask(taskId: string): CodingRunner | null {
-    const repositoryId = this.#repositoryOf(taskId);
-    return repositoryId ? this.#runners.get(repositoryId) ?? null : null;
+    const key = this.#keyForTask(taskId);
+    return key ? this.#runners.get(key) ?? null : null;
   }
 
   #ensureRunnerForTask(taskId: string): CodingRunner | null {
-    const repositoryId = this.#repositoryOf(taskId);
-    if (!repositoryId) return null;
-    const existing = this.#runners.get(repositoryId);
+    const key = this.#keyForTask(taskId);
+    if (!key) return null;
+    const existing = this.#runners.get(key);
     if (existing) return existing;
     const runner = new CodingRunner({ ...this.#options, runtimeSettings: this.#runtimeSettings });
-    this.#runners.set(repositoryId, runner);
+    this.#runners.set(key, runner);
     return runner;
+  }
+
+  /// Retires a finished read-only task's runner. Repository runners are kept
+  /// because the next task in that lane reuses them, but per-task runners would
+  /// otherwise accumulate one per lookup.
+  #retireReadOnlyRunner(taskId: string): void {
+    const key = `read-only:${taskId}`;
+    const runner = this.#runners.get(key);
+    if (!runner) return;
+    this.#runners.delete(key);
+    void runner.dispose();
   }
 }

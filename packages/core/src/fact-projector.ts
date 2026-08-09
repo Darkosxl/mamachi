@@ -62,8 +62,14 @@ export class FactProjector {
 
   project(snapshot: ControllerSnapshot): FactSnapshot {
     const tasks = snapshot.tasks.map((task) => this.projectTask(task, snapshot.seq));
-    const activeTasks = (snapshot.lanes ?? []).flatMap((lane) => {
-      const facts = tasks.find((candidate) => candidate.taskId === lane.taskId);
+    // Lane holders first, then read-only lookups running beside them: both are
+    // live agents from a client's point of view.
+    const activeIds = [
+      ...(snapshot.lanes ?? []).map((lane) => lane.taskId),
+      ...(snapshot.readOnlyRuns ?? []),
+    ];
+    const activeTasks = activeIds.flatMap((taskId) => {
+      const facts = tasks.find((candidate) => candidate.taskId === taskId);
       return facts ? [facts] : [];
     });
     return {

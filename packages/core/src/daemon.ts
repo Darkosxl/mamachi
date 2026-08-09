@@ -135,12 +135,16 @@ async function activeVoiceConnect(keys: {
 // so total concurrency is capped independently of how many repositories are
 // registered.
 const configuredMaxAgents = Number.parseInt(process.env["MAMACHI_MAX_CONCURRENT_AGENTS"] ?? "", 10);
+const configuredMaxLookups = Number.parseInt(process.env["MAMACHI_MAX_CONCURRENT_LOOKUPS"] ?? "", 10);
 const daemon = new MamachiIpcServer({
   token,
   port,
   databasePath,
   ...(Number.isInteger(configuredMaxAgents) && configuredMaxAgents > 0
     ? { maxConcurrentAgents: configuredMaxAgents }
+    : {}),
+  ...(Number.isInteger(configuredMaxLookups) && configuredMaxLookups > 0
+    ? { maxConcurrentReadOnlyAgents: configuredMaxLookups }
     : {}),
   initialWorkspace: process.env["MAMACHI_WORKSPACE"] ?? process.cwd(),
   encryptionKey,

@@ -1050,7 +1050,10 @@ final class AppModel: ObservableObject {
         guard let rawSnapshot else { return }
         activeTaskId = rawSnapshot["activeTaskId"] as? String
         let rawLanes = rawSnapshot["lanes"] as? [[String: Any]] ?? []
+        // Read-only lookups hold no lane but are live agents, so they get a card
+        // too — otherwise concurrent question-answering would be invisible.
         activeTaskIds = rawLanes.compactMap { $0["taskId"] as? String }
+            + (rawSnapshot["readOnlyRuns"] as? [String] ?? [])
         queue = rawSnapshot["queue"] as? [String] ?? []
         guard let rawTasks = rawSnapshot["tasks"] as? [[String: Any]] else { return }
         let previousByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })

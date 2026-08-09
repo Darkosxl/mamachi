@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
-import { extractToolPaths } from "./workspace-guard.ts";
+import { extractToolPaths, toolMayMutate } from "./workspace-guard.ts";
 
 export type PolicyTier = "automatic" | "visual_approval" | "reject";
 export type PolicyCategory =
@@ -12,6 +12,7 @@ export type PolicyCategory =
   | "deployment"
   | "purchase"
   | "outside_repository"
+  | "read_only_violation"
   | "unsupported";
 
 export interface ToolPolicyAssessment {
@@ -70,7 +71,50 @@ function assessment(
   return { tier, category, summary, effectFingerprint: fingerprintToolEffect(toolName, input), toolName };
 }
 
-export function assessToolCall(toolName: string, input: unknown, repository: string): ToolPolicyAssessment {
+export interface ToolPolicyContext {
+  /// A read-only task runs *concurrently* with the repository's mutating agent,
+  /// so its inability to write is a safety property, not a preference: two agents
+  /// writing one working tree is exactly what lanes exist to prevent. Enforced
+  /// here rather than left to a prose constraint the model could ignore.
+  readOnly?: boolean;
+}
+
+export function assessToolCall(
+  toolName: string,
+  input: unknown,
+  repository: string,
+  context: ToolPolicyContext = {},
+): ToolPolicyAssessment {
+  if (context.readOnly) {
+    const verdict = assessMutatingToolCall(toolName, input, repository);
+    // A read-only task gets exactly the routine, non-mutating subset. Anything
+    // that writes, publishes, deploys, or reaches outside the repository is
+    // rejected outright rather than raising an approval card, because nothing a
+    // lookup does should need one.
+    if (toolMayMutate(toolName, input)) {
+      return assessment(
+        "reject",
+        "read_only_violation",
+        `Mamachi blocked ${toolName} because this task is read-only and runs alongside the repository's coding agent`,
+        toolName,
+        input,
+      );
+    }
+    if (verdict.tier !== "automatic") {
+      return assessment(
+        "reject",
+        verdict.category === "routine" ? "read_only_violation" : verdict.category,
+        `Mamachi blocked ${toolName} because a read-only task may not ${verdict.category.replace(/_/g, " ")}`,
+        toolName,
+        input,
+      );
+    }
+    return verdict;
+  }
+  return assessMutatingToolCall(toolName, input, repository);
+}
+
+function assessMutatingToolCall(toolName: string, input: unknown, repository: string): ToolPolicyAssessment {
   const details =
     typeof input === "object" && input !== null && !Array.isArray(input)
       ? (input as Record<string, unknown>)

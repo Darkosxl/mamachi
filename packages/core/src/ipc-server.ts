@@ -84,6 +84,8 @@ export interface IpcServerOptions {
   editorContextTimeoutMs?: number;
   /// Most agents allowed to run at once across all repositories.
   maxConcurrentAgents?: number;
+  /// Most read-only lookups allowed to run alongside them.
+  maxConcurrentReadOnlyAgents?: number;
   hooks?: DaemonHooks;
 }
 
@@ -193,6 +195,9 @@ export class MamachiIpcServer {
       validateEvidence: (taskId, runId, evidenceIds) =>
         this.#artifacts.validateCompletion(taskId, runId, evidenceIds),
       ...(options.maxConcurrentAgents ? { maxConcurrentAgents: options.maxConcurrentAgents } : {}),
+      ...(options.maxConcurrentReadOnlyAgents
+        ? { maxConcurrentReadOnlyAgents: options.maxConcurrentReadOnlyAgents }
+        : {}),
     });
 
     this.#server = Bun.serve<ClientData>({

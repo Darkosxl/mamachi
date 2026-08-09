@@ -607,6 +607,21 @@ ${this.#host.getWorkspace()}
         });
         return {
           agents,
+          // Read-only lookups hold no lane; they run beside the agents above, so
+          // they are reported separately rather than as competing agents.
+          lookups: (snapshot.readOnlyRuns ?? []).flatMap((taskId) => {
+            const task = byId.get(taskId);
+            if (!task) return [];
+            return [
+              {
+                taskId: task.id,
+                repositoryId: task.repositoryId,
+                state: task.state,
+                objective: task.spec.objective,
+                currentStep: this.#host.getTaskFacts?.(task.id)?.currentStep ?? null,
+              },
+            ];
+          }),
           // Repositories with no agent yet are idle and immediately dispatchable.
           idleRepositories: (this.#host.getAvailableWorkspaces?.() ?? [this.#host.getWorkspace()]).filter(
             (repositoryId) => !agents.some((agent) => agent.repositoryId === repositoryId),
@@ -1099,6 +1114,10 @@ ${this.#host.getWorkspace()}
             ],
             attachmentIds: [],
             codingProfileId: "fast",
+            // Runs beside whatever agent is already coding in this repository, and
+            // policy rejects any write, so the restriction is enforced rather than
+            // merely requested above.
+            mode: "read_only",
           },
         });
       }
@@ -1140,6 +1159,7 @@ ${this.#host.getWorkspace()}
             ],
             attachmentIds: [],
             codingProfileId: "fast",
+            mode: "read_only",
           },
         });
       }

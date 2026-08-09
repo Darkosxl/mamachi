@@ -11,6 +11,7 @@ import {
 import {
   applyEvent,
   holdsLane,
+  isReadOnlyTask,
   replayEvents,
   snapshotState,
   type ControllerSnapshot,
@@ -18,13 +19,18 @@ import {
   type TaskRecord,
 } from "./domain.ts";
 import { EventStore, type CommandDecision } from "./event-store.ts";
-import { assessToolCall, type ToolPolicyAssessment } from "./policy.ts";
+import { assessToolCall, type ToolPolicyAssessment, type ToolPolicyContext } from "./policy.ts";
 import type {
   CompletionEvidenceValidation,
   EvidenceArtifact,
 } from "./artifact-store.ts";
 
-export type ToolPolicyAssessor = (toolName: string, input: unknown, repository: string) => ToolPolicyAssessment;
+export type ToolPolicyAssessor = (
+  toolName: string,
+  input: unknown,
+  repository: string,
+  context?: ToolPolicyContext,
+) => ToolPolicyAssessment;
 export type CompletionEvidenceValidator = (
   taskId: string,
   runId: string,
@@ -41,9 +47,14 @@ export interface ControllerOptions {
   /// live agent is another coding process and another provider stream on one
   /// account. Registering twenty repositories should not start twenty agents.
   maxConcurrentAgents?: number;
+  /// Read-only lookups running alongside the mutating agents. Separate from
+  /// `maxConcurrentAgents` so answering a question can never be blocked by the
+  /// coding work it is being asked about, while still bounding total processes.
+  maxConcurrentReadOnlyAgents?: number;
 }
 
 export const defaultMaxConcurrentAgents = 3;
+export const defaultMaxConcurrentReadOnlyAgents = 2;
 
 export class TaskController {
   readonly #store: EventStore;
@@ -52,6 +63,7 @@ export class TaskController {
   readonly #assessTool: ToolPolicyAssessor;
   readonly #validateEvidence: CompletionEvidenceValidator;
   readonly #maxConcurrentAgents: number;
+  readonly #maxConcurrentReadOnlyAgents: number;
   #state: ControllerState;
 
   constructor(store: EventStore, options: ControllerOptions = {}) {
@@ -60,6 +72,10 @@ export class TaskController {
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#assessTool = options.assessTool ?? assessToolCall;
     this.#maxConcurrentAgents = Math.max(1, options.maxConcurrentAgents ?? defaultMaxConcurrentAgents);
+    this.#maxConcurrentReadOnlyAgents = Math.max(
+      1,
+      options.maxConcurrentReadOnlyAgents ?? defaultMaxConcurrentReadOnlyAgents,
+    );
     this.#validateEvidence =
       options.validateEvidence ??
       (() => ({
@@ -211,7 +227,9 @@ export class TaskController {
   authorizeToolCall(signalId: string, taskId: string, toolName: string, input: unknown): ActionResult {
     const task = this.#state.tasks.get(taskId);
     if (!task) return { status: "rejected", code: "task_not_found", explanation: `Task ${taskId} does not exist` };
-    const assessment = this.#assessTool(toolName, input, task.repositoryId);
+    const assessment = this.#assessTool(toolName, input, task.repositoryId, {
+      readOnly: isReadOnlyTask(task),
+    });
     const policyEventPayload = {
       category: assessment.category,
       summary: assessment.summary,
@@ -584,6 +602,7 @@ export class TaskController {
     events.push(
       ...this.#admitQueuedEvents(command.id, pendingQueue, {
         extraTasks: { [taskId]: spec.repositoryId },
+        ...(spec.mode === "read_only" ? { extraReadOnly: new Set([taskId]) } : {}),
       }),
     );
 
@@ -756,7 +775,7 @@ export class TaskController {
         ...this.#admitQueuedEvents(
           command.id,
           this.#state.queue.filter((queuedId) => queuedId !== task.id),
-          { freeing: [task.repositoryId] },
+          { freeing: [task.repositoryId], releasingRuns: [task.id] },
         ),
       );
     }
@@ -884,7 +903,13 @@ export class TaskController {
         }
         const events: NewDomainEvent[] = [finished];
         events.push(
-          ...this.#admitQueuedEvents(signalId, this.#state.queue, { freeing: [task.repositoryId] }),
+          // `freeing` releases a mutating lane; `releasingRuns` also discounts the
+          // finishing task's run, which is what frees a read-only slot since a
+          // read-only task holds no lane to free.
+          ...this.#admitQueuedEvents(signalId, this.#state.queue, {
+            freeing: [task.repositoryId],
+            releasingRuns: [task.id],
+          }),
         );
         return this.#accept(events, task.id);
       },
@@ -906,6 +931,8 @@ export class TaskController {
     options: {
       /// Tasks created by this same decision, absent from `#state`.
       extraTasks?: Readonly<Record<string, string>>;
+      /// Of those, the ids that are read-only.
+      extraReadOnly?: ReadonlySet<string>;
       /// Repositories whose lane is released by earlier events in this decision.
       freeing?: readonly string[];
       /// Tasks whose run ends in this decision — they keep their lane but stop
@@ -914,6 +941,7 @@ export class TaskController {
     } = {},
   ): NewDomainEvent<"task.started">[] {
     const extraTasks = options.extraTasks ?? {};
+    const extraReadOnly = options.extraReadOnly ?? new Set<string>();
     const freeing = options.freeing ?? [];
     const releasingRuns = new Set(options.releasingRuns ?? []);
     const occupied = new Map(this.#state.lanes);
@@ -928,13 +956,25 @@ export class TaskController {
       if (releasingRuns.has(taskId)) continue;
       if (this.#state.tasks.get(taskId)?.activeRunId) liveAgents += 1;
     }
+    let liveReadOnly = 0;
+    for (const taskId of this.#state.readOnlyRuns) {
+      if (!releasingRuns.has(taskId) && this.#state.tasks.get(taskId)?.activeRunId) liveReadOnly += 1;
+    }
 
     const events: NewDomainEvent<"task.started">[] = [];
     for (const queuedTaskId of queue) {
-      if (liveAgents >= this.#maxConcurrentAgents) break;
       const known = this.#state.tasks.get(queuedTaskId);
       const repositoryId = known?.repositoryId ?? extraTasks[queuedTaskId];
-      if (!repositoryId || occupied.has(repositoryId)) continue;
+      if (!repositoryId) continue;
+      // A read-only lookup claims no lane, so it starts beside whatever agent is
+      // already working in that repository — that is the whole point of the mode.
+      const readOnly = known ? isReadOnlyTask(known) : extraReadOnly.has(queuedTaskId);
+      if (readOnly) {
+        if (liveReadOnly >= this.#maxConcurrentReadOnlyAgents) continue;
+      } else {
+        if (liveAgents >= this.#maxConcurrentAgents) continue;
+        if (occupied.has(repositoryId)) continue;
+      }
       const runId = this.#createId();
       events.push(
         this.#event(
@@ -945,8 +985,12 @@ export class TaskController {
           runId,
         ),
       );
-      occupied.set(repositoryId, queuedTaskId);
-      liveAgents += 1;
+      if (readOnly) {
+        liveReadOnly += 1;
+      } else {
+        occupied.set(repositoryId, queuedTaskId);
+        liveAgents += 1;
+      }
     }
     return events;
   }

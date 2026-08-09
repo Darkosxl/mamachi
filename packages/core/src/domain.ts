@@ -108,6 +108,9 @@ export interface ControllerState {
   /// repositoryId → the task holding that repository's mutating lane.
   /// Insertion-ordered, so the last entry is the most recently started task.
   lanes: Map<string, string>;
+  /// Read-only tasks with a live run. They hold no lane, so they are tracked
+  /// separately and never block a repository's mutating agent.
+  readOnlyRuns: Set<string>;
   queue: string[];
   tasks: Map<string, TaskRecord>;
   runs: Map<string, RunRecord>;
@@ -128,6 +131,8 @@ export interface ControllerSnapshot {
   /// Every repository lane currently held, oldest claim first. Always present
   /// on a real snapshot; optional so hand-built fixtures stay terse.
   lanes?: LaneRecord[];
+  /// Read-only tasks running concurrently with the lane holders.
+  readOnlyRuns?: string[];
   queue: string[];
   tasks: TaskRecord[];
   runs: RunRecord[];
@@ -139,6 +144,7 @@ export function createEmptyState(): ControllerState {
   return {
     seq: 0,
     lanes: new Map(),
+    readOnlyRuns: new Set(),
     queue: [],
     tasks: new Map(),
     runs: new Map(),
@@ -147,9 +153,22 @@ export function createEmptyState(): ControllerState {
   };
 }
 
-/// Whether `task` owns its repository's lane. Replaces the old
-/// `task.id === state.activeTaskId` guard.
-export function holdsLane(state: ControllerState, task: Pick<TaskRecord, "id" | "repositoryId">): boolean {
+/// Read-only tasks inspect and answer questions without changing the working
+/// tree, so they run *alongside* the repository's mutating agent instead of
+/// queueing behind it. Policy enforces the restriction; this only decides
+/// scheduling.
+export function isReadOnlyTask(task: Pick<TaskRecord, "spec">): boolean {
+  return task.spec.mode === "read_only";
+}
+
+/// Whether `task` owns the slot it needs to run. A mutating task must hold its
+/// repository's lane; a read-only task never claims one, so it is "in its slot"
+/// whenever it has a live run.
+export function holdsLane(
+  state: ControllerState,
+  task: Pick<TaskRecord, "id" | "repositoryId" | "spec">,
+): boolean {
+  if (isReadOnlyTask(task)) return state.readOnlyRuns.has(task.id);
   return state.lanes.get(task.repositoryId) === task.id;
 }
 
@@ -161,6 +180,7 @@ export function primaryActiveTaskId(state: ControllerState): string | null {
 }
 
 function releaseLane(state: ControllerState, task: TaskRecord): void {
+  state.readOnlyRuns.delete(task.id);
   if (state.lanes.get(task.repositoryId) === task.id) state.lanes.delete(task.repositoryId);
 }
 
@@ -247,7 +267,8 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       const taskId = requireTaskId(event);
       const task = requiredTask(state, taskId);
       const runId = event.payload.runId;
-      const laneOwner = state.lanes.get(task.repositoryId);
+      const readOnly = isReadOnlyTask(task);
+      const laneOwner = readOnly ? undefined : state.lanes.get(task.repositoryId);
       if (laneOwner && laneOwner !== taskId) {
         throw new Error(`Cannot start ${taskId}; ${laneOwner} owns the ${task.repositoryId} lane`);
       }
@@ -266,10 +287,14 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
         startedAt: event.at,
         endedAt: null,
       });
-      // Re-claim moves the lane to the end of the insertion order, keeping
-      // `primaryActiveTaskId` the most recently started task.
-      state.lanes.delete(task.repositoryId);
-      state.lanes.set(task.repositoryId, taskId);
+      if (readOnly) {
+        state.readOnlyRuns.add(taskId);
+      } else {
+        // Re-claim moves the lane to the end of the insertion order, keeping
+        // `primaryActiveTaskId` the most recently started task.
+        state.lanes.delete(task.repositoryId);
+        state.lanes.set(task.repositoryId, taskId);
+      }
       break;
     }
     case "task.pauseRequested": {
@@ -511,6 +536,7 @@ export function snapshotState(state: ControllerState): ControllerSnapshot {
     seq: state.seq,
     activeTaskId: primaryActiveTaskId(state),
     lanes: [...state.lanes].map(([repositoryId, taskId]) => ({ repositoryId, taskId })),
+    readOnlyRuns: [...state.readOnlyRuns],
     queue: [...state.queue],
     tasks: [...state.tasks.values()].map((task) => structuredClone(task)),
     runs: [...state.runs.values()].map((run) => structuredClone(run)),
@@ -544,11 +570,31 @@ export function assertStateInvariants(state: ControllerState): void {
     laneTasks.add(taskId);
   }
 
-  // A task with a live run must hold its repository's lane; otherwise two
-  // agents could be mutating one working tree.
+  // A *mutating* task with a live run must hold its repository's lane; otherwise
+  // two agents could be writing one working tree. Read-only tasks hold no lane by
+  // design, and are tracked in `readOnlyRuns` instead.
   for (const task of state.tasks.values()) {
-    if (task.activeRunId && state.lanes.get(task.repositoryId) !== task.id) {
+    if (!task.activeRunId) continue;
+    if (isReadOnlyTask(task)) {
+      if (!state.readOnlyRuns.has(task.id)) {
+        throw new Error(`Read-only task ${task.id} has an active run without a tracked read-only slot`);
+      }
+      if (state.lanes.get(task.repositoryId) === task.id) {
+        throw new Error(`Read-only task ${task.id} must not hold the ${task.repositoryId} lane`);
+      }
+      continue;
+    }
+    if (state.lanes.get(task.repositoryId) !== task.id) {
       throw new Error(`Task ${task.id} has an active run without holding the ${task.repositoryId} lane`);
+    }
+  }
+
+  for (const taskId of state.readOnlyRuns) {
+    const task = state.tasks.get(taskId);
+    if (!task) throw new Error(`Read-only slot references missing task ${taskId}`);
+    if (!isReadOnlyTask(task)) throw new Error(`Task ${taskId} occupies a read-only slot but is mutating`);
+    if (!(["running", "pause_requested", "paused", "awaiting_user"] as TaskState[]).includes(task.state)) {
+      throw new Error(`Read-only task ${taskId} has invalid state ${task.state}`);
     }
   }
 

@@ -36,6 +36,13 @@ export const TaskSpecSchema = {
     codingProfileId: {
       oneOf: [{ type: "string", minLength: 1 }, { type: "null" }],
     },
+    /// `read_only` tasks answer questions and inspect the repository without
+    /// changing it, so they run alongside the repository's mutating agent instead
+    /// of queueing behind it. Enforced by policy, not by prose. Absent or null
+    /// means an ordinary mutating task.
+    mode: {
+      oneOf: [{ enum: ["mutating", "read_only"] }, { type: "null" }],
+    },
     /// Marks tasks that are one coordinated change spanning several
     /// repositories, so a status query can report the whole change and each
     /// agent can cross-reference its siblings' pull requests. Optional: an

@@ -84,8 +84,15 @@ Mamachi is what we reach for when we *don't* want to sit there:
 - **Answering the coder.** When the agent asks a question, Mamachi relays it
   verbatim and will only forward an answer copied verbatim from your actual
   turn — no paraphrase, no invented reassurance.
-- **Delegated lookups.** `inspect_workspace` and `research_web` spawn read-only
-  fast tasks so "what does this module do" doesn't consume the mutating slot.
+- **Delegated lookups that run *while* it codes.** `inspect_workspace` and
+  `research_web` spawn read-only tasks that hold no lane, so "what does this module
+  do" is answered by a second agent working alongside the one making changes,
+  instead of queueing behind it. Read-only is enforced by policy, not requested in
+  prose: a write, a publish, or a read outside the repository is rejected outright
+  rather than raising an approval card, because you cannot safely approve a second
+  agent writing the tree the first one is editing. Lookups have their own small
+  budget (`MAMACHI_MAX_CONCURRENT_LOOKUPS`, default 2) so answering a question can
+  never be blocked by the coding work it is about.
 
 What we deliberately do *not* use it for: unattended work. Mamachi never
 switches branches, publishes, deploys, or opens a PR unless the accepted task
