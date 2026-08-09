@@ -142,6 +142,8 @@ describe("createVoiceToolkit", () => {
       "list_coding_profiles",
       "capture_editor_context",
       "submit_task",
+      "submit_linked_tasks",
+      "get_link_group",
       "get_task_status",
       "get_task_artifact",
       "answer_task_question",

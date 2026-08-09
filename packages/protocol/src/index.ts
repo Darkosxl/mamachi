@@ -36,6 +36,13 @@ export const TaskSpecSchema = {
     codingProfileId: {
       oneOf: [{ type: "string", minLength: 1 }, { type: "null" }],
     },
+    /// Marks tasks that are one coordinated change spanning several
+    /// repositories, so a status query can report the whole change and each
+    /// agent can cross-reference its siblings' pull requests. Optional: an
+    /// ordinary single-repository task omits it.
+    linkGroupId: {
+      oneOf: [{ type: "string", minLength: 1 }, { type: "null" }],
+    },
   },
   required: [
     "repositoryId",

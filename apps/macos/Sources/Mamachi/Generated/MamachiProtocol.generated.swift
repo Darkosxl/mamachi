@@ -4,7 +4,7 @@ import Foundation
 
 public enum MamachiProtocol {
     public static let envelopeVersion = 1
-    public static let schemaSHA256 = "c133572c8794bfc39d1afa15c1dee49114ad035e444c62ad12f26bb80e496273"
+    public static let schemaSHA256 = "5aad635a392a0bb417b13a84e15c36bd04e1328264f8a6ba9748fea90081cc23"
     public static let commandSchemaJSON = #"""
 {
   "oneOf": [
@@ -63,6 +63,17 @@ public enum MamachiProtocol {
                 "type": "string"
               },
               "type": "array"
+            },
+            "linkGroupId": {
+              "oneOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "objective": {
               "minLength": 1,
@@ -206,6 +217,17 @@ public enum MamachiProtocol {
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "linkGroupId": {
+                  "oneOf": [
+                    {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "objective": {
                   "minLength": 1,
@@ -895,6 +917,17 @@ public enum MamachiProtocol {
             },
             "type": "array"
           },
+          "linkGroupId": {
+            "oneOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "objective": {
             "minLength": 1,
             "type": "string"
@@ -1104,6 +1137,17 @@ public enum MamachiProtocol {
               "type": "string"
             },
             "type": "array"
+          },
+          "linkGroupId": {
+            "oneOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "objective": {
             "minLength": 1,

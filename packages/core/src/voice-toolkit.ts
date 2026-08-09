@@ -222,6 +222,48 @@ ${this.#host.getWorkspace()}
       },
       {
         type: "function",
+        name: "submit_linked_tasks",
+        description:
+          "Dispatch one coordinated change across several repositories at once — for example altering an API and updating the client that calls it. Each entry becomes its own task in its own repository, they run in parallel, and each agent is told which sibling repositories are part of the same change so its pull request can reference them. Use submit_task for work confined to one repository.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            summary: { type: "string", minLength: 1 },
+            tasks: {
+              type: "array",
+              minItems: 2,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  repositoryId: { type: "string", minLength: 1 },
+                  objective: { type: "string", minLength: 1 },
+                  acceptanceCriteria: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
+                  constraints: { type: "array", items: { type: "string", minLength: 1 } },
+                  codingProfileId: { type: ["string", "null"] },
+                },
+                required: ["repositoryId", "objective", "acceptanceCriteria", "constraints", "codingProfileId"],
+              },
+            },
+          },
+          required: ["summary", "tasks"],
+        },
+      },
+      {
+        type: "function",
+        name: "get_link_group",
+        description:
+          "Report every repository in one coordinated cross-repository change, including which are done and which are blocked. Use this to answer whether a multi-repository change has fully landed.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: { linkGroupId: { type: "string", minLength: 1 } },
+          required: ["linkGroupId"],
+        },
+      },
+      {
+        type: "function",
         name: "get_task_status",
         description: "Read one authoritative view of a task or the active task.",
         parameters: {
@@ -516,6 +558,7 @@ ${this.#host.getWorkspace()}
               queuedBehind: snapshot.queue.filter(
                 (queuedId) => byId.get(queuedId)?.repositoryId === lane.repositoryId,
               ).length,
+              ...(task.spec.linkGroupId ? { linkGroupId: task.spec.linkGroupId } : {}),
             },
           ];
         });
@@ -616,6 +659,101 @@ ${this.#host.getWorkspace()}
           }
         }
         return result;
+      }
+      case "submit_linked_tasks": {
+        assertOnlyKeys(input, ["summary", "tasks"], name);
+        const summary = requireString(input["summary"], "summary");
+        const entries = input["tasks"];
+        if (!Array.isArray(entries) || entries.length < 2) {
+          throw new Error("submit_linked_tasks needs at least two tasks");
+        }
+        const parsed = entries.map((entry, index) => {
+          if (!isObject(entry)) throw new Error(`tasks[${index}] must be an object`);
+          assertOnlyKeys(
+            entry,
+            ["repositoryId", "objective", "acceptanceCriteria", "constraints", "codingProfileId"],
+            `tasks[${index}]`,
+          );
+          return {
+            repositoryId: requireString(entry["repositoryId"], `tasks[${index}].repositoryId`),
+            objective: requireString(entry["objective"], `tasks[${index}].objective`),
+            acceptanceCriteria: requireStringArray(
+              entry["acceptanceCriteria"],
+              `tasks[${index}].acceptanceCriteria`,
+              false,
+            ),
+            constraints: requireStringArray(entry["constraints"], `tasks[${index}].constraints`, true),
+            codingProfileId: requireNullableString(entry["codingProfileId"], `tasks[${index}].codingProfileId`),
+          };
+        });
+        const repositories = parsed.map((entry) => entry.repositoryId);
+        if (new Set(repositories).size !== repositories.length) {
+          // Two entries in one repository would contend for a single lane, so the
+          // second would silently queue rather than run alongside the others.
+          throw new Error("Each linked task must target a different repository or worktree");
+        }
+
+        const linkGroupId = Bun.randomUUIDv7();
+        const submitted: Array<{ repositoryId: string; taskId: string | null; status: string }> = [];
+        for (const entry of parsed) {
+          const siblings = repositories.filter((repository) => repository !== entry.repositoryId);
+          const result = await this.#host.executeCommand({
+            id: Bun.randomUUIDv7(),
+            type: "task.submit",
+            actor: "voice",
+            expectedRevision: null,
+            payload: {
+              repositoryId: entry.repositoryId,
+              objective: entry.objective,
+              acceptanceCriteria: entry.acceptanceCriteria,
+              // Sibling awareness rides in the accepted spec so it reaches the
+              // coding agent's prompt through the existing constraint path, with
+              // no change to either runner.
+              constraints: [
+                ...entry.constraints,
+                `This is part of a coordinated change (${linkGroupId}): ${summary}`,
+                `Sibling repositories in the same change: ${siblings.join(", ")}. If you open a pull request, state that it belongs to coordinated change ${linkGroupId} and name the sibling repositories, so the pull requests are mutually discoverable.`,
+              ],
+              attachmentIds: [],
+              codingProfileId: entry.codingProfileId,
+              linkGroupId,
+            },
+          });
+          submitted.push({
+            repositoryId: entry.repositoryId,
+            taskId: result.status === "accepted" ? result.taskId ?? null : null,
+            status: result.status,
+          });
+        }
+        return {
+          linkGroupId,
+          summary,
+          tasks: submitted,
+          accepted: submitted.filter((entry) => entry.status === "accepted").length,
+        };
+      }
+      case "get_link_group": {
+        assertOnlyKeys(input, ["linkGroupId"], name);
+        const linkGroupId = requireString(input["linkGroupId"], "linkGroupId");
+        const snapshot = this.#host.getSnapshot();
+        const members = snapshot.tasks.filter((task) => task.spec.linkGroupId === linkGroupId);
+        if (members.length === 0) {
+          return { status: "not_found", explanation: `No tasks belong to change ${linkGroupId}` };
+        }
+        return {
+          linkGroupId,
+          tasks: members.map((task) => ({
+            taskId: task.id,
+            repositoryId: task.repositoryId,
+            state: task.state,
+            objective: task.spec.objective,
+            summary: task.terminalSummary,
+            pendingQuestion: task.pendingQuestion,
+          })),
+          // The change is only landed once every repository in it is done.
+          complete: members.every((task) => task.state === "completed"),
+          blocked: members.filter((task) => task.state === "awaiting_user").map((task) => task.id),
+        };
       }
       case "get_task_status": {
         assertOnlyKeys(input, ["taskId", "view"], name);
@@ -1217,6 +1355,7 @@ ${this.#host.getWorkspace()}
       repositoryId: task.repositoryId,
       summary: task.terminalSummary,
       queuePosition: snapshot.queue.indexOf(task.id),
+      ...(task.spec.linkGroupId ? { linkGroupId: task.spec.linkGroupId } : {}),
     };
     if (view === "brief") return brief;
     if (view === "current_step") {
