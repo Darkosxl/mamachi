@@ -6,6 +6,12 @@ struct MenuBarView: View {
     let showOverlay: () -> Void
     let hideOverlay: () -> Void
 
+    private var repositoryMenuLabel: String {
+        let name = URL(filePath: model.workspace).lastPathComponent
+        let others = max(0, model.workspaces.count - 1)
+        return others > 0 ? "\(name) +\(others)" : name
+    }
+
     var body: some View {
         Group {
             Label(model.menuBarStatusText, systemImage: model.menuBarSystemImage)
@@ -67,10 +73,26 @@ struct MenuBarView: View {
 
             Divider()
 
-            Button {
-                model.chooseWorkspace()
+            Menu {
+                ForEach(model.workspaces, id: \.self) { path in
+                    Button {
+                        model.selectWorkspace(path)
+                    } label: {
+                        Label(
+                            URL(filePath: path).lastPathComponent,
+                            systemImage: path == model.workspace ? "checkmark.circle.fill" : "folder"
+                        )
+                    }
+                }
+                Divider()
+                Button("Add Repository…") { model.chooseWorkspace() }
+                if model.workspaces.count > 1 {
+                    Button("Remove \(URL(filePath: model.workspace).lastPathComponent)", role: .destructive) {
+                        model.removeWorkspace(model.workspace)
+                    }
+                }
             } label: {
-                Label(URL(filePath: model.workspace).lastPathComponent, systemImage: "folder")
+                Label(repositoryMenuLabel, systemImage: "folder")
             }
 
             Button(action: model.openSettings) {

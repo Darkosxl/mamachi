@@ -161,7 +161,7 @@ describe("createVoiceToolkit", () => {
     ]);
     expect(toolkit.tools().every((tool) => tool.type === "function" && tool.parameters["type"] === "object")).toBe(true);
     const instructions = toolkit.instructions();
-    expect(instructions).toContain("# Current workspace\n/repo");
+    expect(instructions).toContain("# Registered repositories\nActive: /repo");
     expect(instructions).toContain("Enabled capability categories: applications, shell.");
     expect(instructions).toContain("Confirmation policy: always.");
     toolkit.dispose();

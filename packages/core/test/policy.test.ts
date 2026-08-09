@@ -28,6 +28,21 @@ describe("assessToolCall", () => {
     expect(publication.effectFingerprint).not.toBe(outsideWrite.effectFingerprint);
   });
 
+  test("requires approval before opening or merging a pull request", () => {
+    for (const command of [
+      "gh pr create --fill --base main",
+      "gh pr merge 42 --squash",
+      "gh repo create mamachi/spike --private",
+    ]) {
+      expect(assessToolCall("bash", { command }, repository)).toMatchObject({
+        tier: "visual_approval",
+        category: "external_publication",
+      });
+    }
+    // Reading pull requests stays routine.
+    expect(assessToolCall("bash", { command: "gh pr list" }, repository).tier).toBe("automatic");
+  });
+
   test("rejects commands that enumerate the daemon environment", () => {
     expect(assessToolCall("bash", { command: "env" }, repository))
       .toMatchObject({ tier: "reject", category: "credential_access" });

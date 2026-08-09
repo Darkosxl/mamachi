@@ -69,9 +69,17 @@ Mamachi is what we reach for when we *don't* want to sit there:
   Requests for a busy repository stack up in a queue you can reorder by voice.
   Substantive coding work automatically jumps ahead of queued research and
   lookup tasks.
+- **Several repositories in one turn.** Repositories you select stay
+  registered, so "add the same rate limiter to the API and the worker" becomes
+  one task per repository, each running its own agent against its own
+  acceptance criteria.
+- **Delivery you choose.** A task stops at verified working-tree edits by
+  default; ask for a commit, or for a pull request, and the agent branches,
+  commits, pushes, and opens it — with the push and the PR each raising their
+  own permission card.
 - **Status without trace-reading.** "How's it going" returns phase, changed
-  files, verification state, and evidence — derived from the event log, not from
-  the model's memory of what it said earlier.
+  files, verification state, and evidence for every running agent — derived
+  from the event log, not from the model's memory of what it said earlier.
 - **Course correction that doesn't corrupt the run.** A consequential amendment
   pauses at the next safe tool boundary, records a new versioned task spec, and
   resumes the *same* backend session under it. Prior revisions are preserved.

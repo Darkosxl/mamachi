@@ -40,6 +40,7 @@ interface RequestEnvelope {
     | "state.get"
     | "workspace.select"
     | "workspace.focus"
+    | "workspace.remove"
     | "editor.state"
     | "context.capture"
     | "context.remove"
@@ -122,6 +123,7 @@ function parseRequest(input: unknown): RequestEnvelope {
     "state.get",
     "workspace.select",
     "workspace.focus",
+    "workspace.remove",
     "editor.state",
     "context.capture",
     "context.remove",
@@ -159,12 +161,17 @@ export class MamachiIpcServer {
   readonly #clients = new Set<ClientSocket>();
   readonly #server: Server<ClientData>;
   #workspace: string;
+  /// Every repository Mamachi may target, active one included. Insertion
+  /// ordered; the active workspace is only the default for capture and editor
+  /// traffic, not a restriction on which repository a task may target.
+  readonly #workspaces = new Set<string>();
   readonly #screenshotDirectory: string | null;
 
   constructor(options: IpcServerOptions) {
     this.#token = options.token;
     this.#hooks = options.hooks ?? {};
     this.#workspace = realpathSync(options.initialWorkspace ?? process.cwd());
+    this.#workspaces.add(this.#workspace);
     const databasePath = options.databasePath ?? ":memory:";
     this.#screenshotDirectory = databasePath === ":memory:"
       ? null
@@ -189,6 +196,7 @@ export class MamachiIpcServer {
           this.#send(socket, "server.ready", {
             clientId: socket.data.id,
             workspace: this.#workspace,
+            workspaces: this.workspaces,
             snapshot: this.#controller.snapshot(),
             facts: this.#facts.project(this.#controller.snapshot()),
           });
@@ -215,6 +223,11 @@ export class MamachiIpcServer {
 
   get workspace(): string {
     return this.#workspace;
+  }
+
+  /// Registered repositories, active one first.
+  get workspaces(): string[] {
+    return [this.#workspace, ...[...this.#workspaces].filter((path) => path !== this.#workspace)];
   }
 
   emit(type: string, payload: unknown): void {
@@ -323,22 +336,31 @@ export class MamachiIpcServer {
   async executeCommand(input: unknown): Promise<ActionResult> {
     const command = parseCommand(input);
     if (command.type === "task.submit") {
-      if (command.payload.repositoryId !== this.#workspace) {
+      // Any registered repository is a valid target, not only the active one,
+      // so one voice turn can dispatch work across several repositories.
+      if (!this.#workspaces.has(command.payload.repositoryId)) {
         return {
           status: "rejected",
           code: "workspace_mismatch",
-          explanation: "The task repository does not match the selected workspace",
+          explanation: "The task repository is not one of the registered workspaces",
         };
       }
       const attachments = this.#artifacts.get(command.payload.attachmentIds);
+      // Editor captures stay bound to the repository they came from. A screen
+      // capture is not repository content, so it may be handed to any
+      // registered repository's agent.
       if (
         attachments.length !== command.payload.attachmentIds.length ||
-        attachments.some((artifact) => artifact.workspace !== command.payload.repositoryId)
+        attachments.some((artifact) =>
+          artifact.kind === "screenshot"
+            ? !this.#workspaces.has(artifact.workspace)
+            : artifact.workspace !== command.payload.repositoryId
+        )
       ) {
         return {
           status: "rejected",
           code: "attachment_mismatch",
-          explanation: "Every task attachment must exist and belong to the selected workspace",
+          explanation: "Every task attachment must exist and belong to a registered workspace",
         };
       }
     }
@@ -493,6 +515,7 @@ export class MamachiIpcServer {
           : [];
         return {
           workspace: this.#workspace,
+          workspaces: this.workspaces,
           snapshot,
           facts: this.#facts.project(snapshot),
           events,
@@ -510,9 +533,39 @@ export class MamachiIpcServer {
         }
         const path = realpathSync(request.payload["path"]);
         if (!statSync(path).isDirectory()) throw new Error("Selected workspace is not a directory");
+        // Selecting registers: a repository stays targetable after focus moves
+        // on, which is what lets one voice turn dispatch work to several repos.
+        this.#workspaces.add(path);
         this.#workspace = path;
-        this.emit("workspace.changed", { path, source: request.type === "workspace.focus" ? "vscode" : "user" });
-        return { path };
+        this.emit("workspace.changed", {
+          path,
+          workspaces: this.workspaces,
+          source: request.type === "workspace.focus" ? "vscode" : "user",
+        });
+        return { path, workspaces: this.workspaces };
+      }
+      case "workspace.remove": {
+        if (
+          !isObject(request.payload) ||
+          !hasOnlyKeys(request.payload, ["path"]) ||
+          typeof request.payload["path"] !== "string"
+        ) {
+          throw new Error("workspace.remove requires one path string");
+        }
+        const path = realpathSync(request.payload["path"]);
+        if (!this.#workspaces.has(path)) throw new Error("That repository is not registered");
+        if (this.#workspaces.size === 1) throw new Error("At least one repository must stay registered");
+        const snapshot = this.#controller.snapshot();
+        const busy = snapshot.tasks.some(
+          (task) =>
+            task.repositoryId === path &&
+            (snapshot.activeTaskIds.includes(task.id) || snapshot.queue.includes(task.id)),
+        );
+        if (busy) throw new Error("Finish or cancel that repository's work before removing it");
+        this.#workspaces.delete(path);
+        if (this.#workspace === path) this.#workspace = this.workspaces[0] as string;
+        this.emit("workspace.changed", { path: this.#workspace, workspaces: this.workspaces, source: "user" });
+        return { path: this.#workspace, workspaces: this.workspaces };
       }
       case "editor.state": {
         if (
@@ -528,7 +581,9 @@ export class MamachiIpcServer {
         }
         const requestedWorkspace = resolve(request.payload["workspace"]);
         const workspace = realpathSync(requestedWorkspace);
-        if (workspace !== this.#workspace) throw new Error("Editor state does not belong to the selected workspace");
+        if (!this.#workspaces.has(workspace)) {
+          throw new Error("Editor state does not belong to a registered workspace");
+        }
         const requestedPath = resolve(requestedWorkspace, request.payload["path"]);
         const relation = relative(requestedWorkspace, requestedPath);
         if (relation === "" || relation === ".." || relation.startsWith(`..${sep}`) || isAbsolute(relation)) {
@@ -702,9 +757,10 @@ export class MamachiIpcServer {
     if (typeof kind !== "string" || !editorContextKinds.includes(kind as ContextKind)) {
       throw new Error("context.capture kind is invalid");
     }
-    if (typeof workspace !== "string" || realpathSync(workspace) !== this.#workspace) {
-      throw new Error("Captured context does not belong to the selected workspace");
+    if (typeof workspace !== "string" || !this.#workspaces.has(realpathSync(workspace))) {
+      throw new Error("Captured context does not belong to a registered workspace");
     }
+    const capturedWorkspace = realpathSync(workspace);
     for (const key of ["path", "language", "content", "selection", "terminalExcerpt"]) {
       const value = payload[key];
       if (value !== undefined && typeof value !== "string") throw new Error(`context.capture ${key} must be a string`);
@@ -719,14 +775,14 @@ export class MamachiIpcServer {
       ? resolve(workspace, payload["path"])
       : null;
     const path = requestedPath === null ? null : realpathSync(requestedPath);
-    const relativePath = path === null ? null : relative(this.#workspace, path);
+    const relativePath = path === null ? null : relative(capturedWorkspace, path);
     if (
       relativePath !== null &&
       (relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath))
     ) {
-      throw new Error("Captured file is outside the selected workspace");
+      throw new Error("Captured file is outside its workspace");
     }
-    const normalizedPayload = { ...payload, workspace: this.#workspace, ...(path ? { path } : {}) };
+    const normalizedPayload = { ...payload, workspace: capturedWorkspace, ...(path ? { path } : {}) };
     const summary =
       kind === "active_file"
         ? `Active file: ${path ?? "unknown"}`
@@ -735,7 +791,7 @@ export class MamachiIpcServer {
           : kind === "diagnostics"
             ? `Diagnostics: ${path ?? "workspace"}`
             : "Explicit terminal excerpt";
-    const artifact = this.#artifacts.capture(kind as ContextKind, this.#workspace, summary, normalizedPayload);
+    const artifact = this.#artifacts.capture(kind as ContextKind, capturedWorkspace, summary, normalizedPayload);
     this.emit("context.captured", {
       id: artifact.id,
       kind: artifact.kind,
@@ -752,6 +808,7 @@ export class MamachiIpcServer {
     if (events.length === 0) return;
     this.emit("state.snapshot", {
       workspace: this.#workspace,
+      workspaces: this.workspaces,
       snapshot: this.#controller.snapshot(),
       facts: this.#facts.project(this.#controller.snapshot()),
     });

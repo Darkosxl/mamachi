@@ -258,13 +258,14 @@ describe("ExternalCliRunner", () => {
     expect(result.emittedTypes).toContain("coder.running");
   });
 
-  test("grants repository-local Git metadata access to explicit commit tasks", async () => {
+  test("grants repository-local Git metadata access to commit-delivery tasks", async () => {
     const repository = mkdtempSync(join(tmpdir(), "mamachi-codex-commit-"));
     temporaryDirectories.push(repository);
     const task = createTask(repository, "codex");
-    task.spec.objective = "Commit all current uncommitted changes";
-    task.spec.acceptanceCriteria = ["All current changes are committed with an agent-selected message"];
-    task.spec.constraints = ["Do not modify files beyond what is needed to commit existing changes"];
+    // Delivery, not the wording of the objective, authorizes writing git metadata.
+    task.spec.delivery = "commit";
+    task.spec.objective = "Rename the login helper";
+    task.spec.acceptanceCriteria = ["The renamed helper is verified"];
     const argumentsPath = join(repository, "captured-arguments");
     const promptPath = join(repository, "captured-prompt");
     const environmentPath = join(repository, "captured-environment");
@@ -339,7 +340,7 @@ describe("ExternalCliRunner", () => {
       expect(argumentsList).not.toContain("resume");
       expect(argumentsList).not.toContain("codex-existing-session");
       const prompt = readFileSync(promptPath, "utf8");
-      expect(prompt).toContain("explicitly authorizes staging and committing");
+      expect(prompt).toContain("Delivery: commit.");
       expect(prompt).toContain("The exact answer to your pending question is: Yes, grant write access to .git");
       expect(prompt).not.toContain("Do not commit");
       const childEnvironment = readFileSync(environmentPath, "utf8");

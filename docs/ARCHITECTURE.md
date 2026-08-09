@@ -70,6 +70,10 @@ validation error, not a warning. `protocol.test.ts` pins the important negative
 cases — notably that `workspace.conflictDetected` rejects a `content` field,
 because **source text must never enter an event payload**.
 
+`TaskSpec.delivery ∈ {working_tree, commit, pull_request}` says how finished
+work leaves the agent. It is **optional**: specs persisted before it existed
+must still replay, and an absent value means `working_tree`.
+
 ### 3.2 The command set
 
 `task.submit`, `task.requestPause`, `task.revise`, `task.resume`,
@@ -326,8 +330,9 @@ unconditionally, backfilling `backend: "omp"` into pre-multi-backend
   `timingSafeEqual`
 - anything else → 404
 
-Text frames are `{version:1, id, type, payload}` against a **15-type allowlist**:
-`state.get`, `workspace.select`, `workspace.focus`, `editor.state`,
+Text frames are `{version:1, id, type, payload}` against a **16-type allowlist**:
+`state.get`, `workspace.select`, `workspace.focus`, `workspace.remove`,
+`editor.state`,
 `context.capture`, `context.remove`, `command.execute`, `settings.update`,
 `voice.connect`, `voice.disconnect`, `voice.engagement`, `voice.interrupt`,
 `voice.text`, `voice.mode`, `editor.context.response`.
@@ -344,9 +349,20 @@ consistent. `state.get {afterSeq}` is the reconnect path; `reset: true` tells a
 stale client (one whose sequence is *ahead* of the store) to rebuild from the
 snapshot. Replay is clamped to `seq <= snapshot.seq`.
 
+**The workspace registry.** `#workspaces` is every repository Mamachi may
+target; `#workspace` is only the active one, the default for capture and editor
+traffic. `workspace.select` and `workspace.focus` both register and activate;
+`workspace.remove` deregisters and refuses while that repository has a running
+or queued task, and refuses to empty the registry. Every client payload that
+carries `workspace` also carries `workspaces`, active first.
+
 **Boundary checks worth knowing.** `task.submit` requires
-`payload.repositoryId` to equal the selected workspace and every attachment id
-to resolve inside it, both *before* the controller sees the command.
+`payload.repositoryId` to be a **registered** repository — not necessarily the
+active one, which is what lets one voice turn dispatch work to several
+repositories. Editor captures must belong to the target repository; a
+`screenshot` artifact is not repository content and may attach to any
+registered repository. Both are checked *before* the controller sees the
+command.
 `editor.state` accepts metadata only — `{workspace, path, version, dirty, open}`
 — never document content. Captured context is capped at 128 KiB. Screenshots
 must be an absolute `.png`/`.jpg`/`.jpeg` path and are copied into
@@ -364,7 +380,7 @@ returning `tier ∈ {automatic, visual_approval, reject}`:
 | 1 | `rm -rf /`, `mkfs`/`diskutil eraseDisk`, fork bomb | **reject** / `unsupported` |
 | 2 | credential access: `*_API_KEY`, `MAMACHI_TOKEN`, `AWS_*`, `GITHUB_TOKEN`, `.env`, `.ssh/`, `id_rsa`, `security find-*-password`, bare `env`/`printenv`/`export` | **reject** / `credential_access` |
 | 3 | purchase / checkout / `stripe payment` | approval / `purchase` |
-| 4 | `npm\|bun\|cargo\|gem\|pypi\|twine publish`, `gh release`, `git push` | approval / `external_publication` |
+| 4 | `npm\|bun\|cargo\|gem\|pypi\|twine publish`, `gh release`, `gh pr create\|merge`, `gh repo create`, `git push` | approval / `external_publication` |
 | 5 | `vercel\|netlify\|fly\|railway\|firebase deploy`, `kubectl apply`, `terraform apply` | approval / `deployment` |
 | 6 | `git reset --hard`, `clean`, `restore`, `checkout --`, `switch`, `branch -D`, `rebase`, `commit`, `push`, `tag -d` | approval / `destructive_git` |
 | 7 | `rm`, `shred`, `dd`, `chmod -R`, output redirection | approval / `destructive_filesystem` |
@@ -547,8 +563,12 @@ authenticated loopback policy service; native `PreToolUse` hooks synchronously
 submit every proposed tool call to `assessToolCall` and deny on service failure.
 The CLIs retain their native workspace sandbox as a second boundary.
 
-`--add-dir <repo>/.git` appears only for an explicit commit task — a
-deliberate, narrow escalation.
+`--add-dir <repo>/.git` appears only when the accepted spec's
+`delivery` is `commit` or `pull_request` — a deliberate, narrow escalation
+driven by the specification, never by the wording of the objective. Under
+`pull_request` the agent branches, commits, pushes, and runs `gh pr create`;
+the push and the PR each raise their own fingerprinted permission card
+([§4.9](#49-policy)).
 
 ### 5.5 Adding a fourth backend
 
@@ -620,6 +640,13 @@ tests.
 | `control_computer`, `resolve_computer_control` | mutates the Mac, not the controller |
 
 Every schema is `additionalProperties: false`.
+
+**Addressing agents and repositories.** `get_task_status` with `taskId: null`
+returns one entry per running agent; every other task tool takes an exact
+`taskId`. `submit_task` takes any registered `repositoryId` and a required
+`delivery`, so fanning one change across repositories is one call per
+repository — there is no batch tool, and each task keeps its own spec,
+lane, evidence, and pull request.
 
 **What the voice model cannot do.** There is no tool for reading a file, writing
 or editing a file, listing a directory, running git, running tests, or running a
