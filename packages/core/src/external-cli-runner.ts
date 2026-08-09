@@ -775,6 +775,12 @@ export class ExternalCliRunner {
         ...(gitMetadataWriteAllowed
           ? ["-c", `sandbox_workspace_write.writable_roots=[${JSON.stringify(join(task.repositoryId, ".git"))}]`]
           : []),
+        // Pushing a branch and opening a pull request need the network, which
+        // the workspace-write sandbox denies by default. Every such command
+        // still passes the policy hook and its own permission card first.
+        ...(taskDelivery(task) === "pull_request"
+          ? ["-c", "sandbox_workspace_write.network_access=true"]
+          : []),
       ];
       if (this.#sessionId) {
         return [
