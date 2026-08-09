@@ -238,6 +238,21 @@ automatically its own lane — that is what lets one repository host several age
 main repository's shared store, both outside the tree. `gitWritableRoots` resolves
 both so a commit-authorizing task is not sandboxed out of committing.
 
+**Steering an external backend.** OMP is embedded, so `steer` injects into the
+live session mid-turn. Codex and Claude are driven non-interactively: each process
+reads its prompt from stdin once, and neither CLI's hook contract carries text
+*into* a running turn — the PreToolUse rendezvous can only allow or deny. So
+`askCoder` / `steer` / `followUp` queue a `TurnContinuation` and deliver it as the
+next turn's prompt on the same persisted session, which keeps context. A follow-up
+or question is delivered at the turn's natural end, *before* completion is
+reported, so it cannot be lost by the task finishing first; a steer additionally
+kills the process at its next boundary so it lands promptly. That kill makes the
+exit code non-zero, which is why the steering check sits above the error branch
+alongside the pause checks, and why the interrupted turn's changed files are still
+recorded as evidence. A question's answer arrives in the summary of the turn it was
+delivered *into*, so the `coder.answered` relay is armed on delivery and fires when
+that turn ends.
+
 Concurrent agents also multiply provider load, so a transient rate limit is
 retried rather than failed: both runners wait a bounded, clamped delay and resume
 the same session (`rate-limit.ts`). Limits that will not clear on their own are

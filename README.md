@@ -105,8 +105,9 @@ Near-term direction, roughly in order:
    codegen'd; the VS Code extension and the terminal client are the first two
    consumers. A native Windows voice client (audio capture, overlay) is still
    open.
-3. **External-backend live steering.** Codex and Claude sessions persist and
-   resume, but in-turn `askCoder` / `steer` / `followUp` remain OMP-only.
+3. **In-turn external steering.** Steering now reaches every backend, but Codex
+   and Claude apply it at the next turn boundary on the same session rather than
+   mid-turn, because neither CLI exposes an input channel while a turn runs.
 4. **More backends and more engines.** Both are documented extension points —
    see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

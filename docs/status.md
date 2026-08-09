@@ -27,7 +27,7 @@ coding runs.
 Reproduce with:
 
 ```bash
-bun run check                                      # 175 Bun + 48 Swift pass; no drift
+bun run check                                      # 179 Bun + 48 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
@@ -133,6 +133,14 @@ is exercised manually and is **not** covered by automated tests.
   microphone sleep. No shell, filesystem, git, or edit tools.
 - Consequential changes pause at a safe boundary, persist a revised spec, and
   resume. Low-risk clarifications use direct steering.
+- Steering works on every backend, with the same wording, through
+  `ask_coder` / `steer_coder` / `follow_up_coder`. OMP steers the live session
+  in-turn. Codex and Claude read their prompt from stdin once per process and
+  expose no mid-turn input channel, so steering is queued and delivered as the
+  next turn's prompt on the same persisted session — immediately for a follow-up
+  or question at the turn's natural end, and for a steer by stopping the process
+  at its next boundary first. A queued follow-up therefore cannot be lost by the
+  task completing before it runs.
 - Completion, failure, and attention briefs queue durably while sleeping and are
   delivered on re-engagement. Open coder questions are restored from controller
   state and proactively relayed after reconnection.
@@ -211,7 +219,6 @@ Each of these is a real, scoped piece of work. Contributions welcome — see
 | Unix-domain socket IPC | The design specifies a Unix socket with length-prefixed frames. Reality is a loopback TCP WebSocket with Bearer auth. Everything else in that section is implemented. |
 | ~20 catalogued events | `intent.updated`, `task.phaseChanged`, `plan.updated`, `step.*`, `decision.recorded`, `blocker.*`, `verification.*`, and the `voice.*` lifecycle events have no schema and no emitter. Phase is derived, not evented. |
 | Relational read models | Eight tables exist as DDL with zero readers and zero writers. Intent drafts have no implementation at all. |
-| External-backend steering | `askCoder`/`steer`/`followUp` return `false` for Codex and Claude; live steering is OMP-only. `steerCoder`/`followUpCoder` are wired in the daemon but no voice tool calls them. |
 | Login item and automatic updater | Neither exists. Updates are explicitly manual; the release path is versioned, signed, notarized, and checksummed. |
 
 ## Release gates
