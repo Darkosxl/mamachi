@@ -70,10 +70,10 @@ the providers you configure.
 | Interaction | Hybrid: a wake gesture (double-tap for hands-free, hold for push-to-talk, tap to stop) or fallback hotkey wakes or resumes a voice session; the microphone sleeps when disengaged |
 | Dispatch | Adaptive by risk and task size |
 | Coding context visible to voice | Curated semantic event stream with artifacts fetched on demand |
-| Coding concurrency | One active coding job plus a global queue |
+| Coding concurrency | One active coding job per registered repository; global queue across repos |
 | Deployment | Local-first desktop application |
 | Platform | macOS native first |
-| Voice provider | OpenAI Realtime 2.1 behind a provider adapter |
+| Voice provider | OpenAI Realtime, cascaded Scribe→GPT→Flash, or Grok Voice behind a provider adapter |
 | Coding backend | Explicit user choice: embedded OMP SDK, Codex CLI, or Claude Code |
 | Coding-agent integration | Persist and resume the selected backend’s session; never silently fall back to another account |
 | Mid-flight steering | Risk-aware: direct clarifications, confirmed consequential amendments, unrelated work queued |
@@ -106,11 +106,12 @@ the providers you configure.
 - Native macOS menu-bar app
 - Bare-modifier wake gesture (double-tap, hold-to-talk) with `⌥Space` fallback and resumable duplex voice session
 - Floating overlay and task drawer
-- OpenAI Realtime 2.1 voice adapter (default) plus a user-selectable cascaded engine: ElevenLabs Scribe v2 Realtime STT → GPT-5.5 (Responses API, reasoning effort `none`) → ElevenLabs Flash v2.5 TTS
+- OpenAI Realtime voice adapter (default), cascaded ElevenLabs Scribe v2 → GPT-5.5 → Flash TTS, and Grok Voice (`grok-voice-latest`) speech-to-speech
 - Local Bun/TypeScript orchestration daemon
 - Embedded OMP `AgentSession` plus structured Codex CLI and Claude Code adapters
 - Explicit coding-backend selection, authenticated-account detection, and resumable backend sessions
-- One active coding task and a global queue
+- One active coding task per registered repository and a global queue
+- Durable workspace registry and first-class `task.openPullRequest` (authorized + visually approved)
 - Deterministic command/event controller
 - Persistent SQLite event and task state
 - Passive observer and policy model roles
@@ -129,8 +130,9 @@ the providers you configure.
 - Cloud workspaces or hosted repository execution
 - Hosted accounts, billing, or provider proxying
 - Compatibility with coding agents beyond OMP, Codex CLI, and Claude Code
-- Multiple simultaneous mutating coding jobs
-- Automatic branches, commits, pull requests, or worktree merging
+- Multiple simultaneous mutating coding jobs in the same repository
+- Automatic branches, commits, or pull requests without explicit task authorization and visual approval
+- Automatic worktree merging
 - JetBrains, Xcode, Vim, or terminal plugins beyond basic foreground-app fallback
 - A full IDE, embedded terminal, or complete raw agent trace viewer
 - Always-on background microphone recording

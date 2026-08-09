@@ -10,6 +10,7 @@ import {
 } from "@mamachi/protocol";
 import {
   applyEvent,
+  isActiveTask,
   replayEvents,
   snapshotState,
   type ControllerSnapshot,
@@ -22,6 +23,20 @@ import type {
   CompletionEvidenceValidation,
   EvidenceArtifact,
 } from "./artifact-store.ts";
+import {
+  createGithubPullRequest,
+  pullRequestEffectFingerprint,
+  taskAllowsOpenPullRequestFromSpec,
+  withLinkedPullRequestCrossRefs,
+  type OpenPullRequestExecutor,
+  type OpenPullRequestInput,
+} from "./pull-request.ts";
+import {
+  isScoutSpec,
+  maxConcurrentAgents,
+  normalizeTaskSpec,
+  toolLooksMutating,
+} from "./task-lanes.ts";
 
 export type ToolPolicyAssessor = (toolName: string, input: unknown, repository: string) => ToolPolicyAssessment;
 export type CompletionEvidenceValidator = (
@@ -35,6 +50,7 @@ export interface ControllerOptions {
   now?: () => string;
   assessTool?: ToolPolicyAssessor;
   validateEvidence?: CompletionEvidenceValidator;
+  openPullRequest?: OpenPullRequestExecutor;
 }
 
 export class TaskController {
@@ -43,6 +59,8 @@ export class TaskController {
   readonly #now: () => string;
   readonly #assessTool: ToolPolicyAssessor;
   readonly #validateEvidence: CompletionEvidenceValidator;
+  readonly #openPullRequest: OpenPullRequestExecutor;
+  readonly #pendingPullRequests = new Map<string, OpenPullRequestInput>();
   #state: ControllerState;
 
   constructor(store: EventStore, options: ControllerOptions = {}) {
@@ -58,6 +76,7 @@ export class TaskController {
         verificationComplete: false,
         explanation: "No persisted evidence validator is configured",
       }));
+    this.#openPullRequest = options.openPullRequest ?? createGithubPullRequest;
     this.#state = replayEvents(store.readAfter());
   }
 
@@ -123,7 +142,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.state !== "running" || !task.activeRunId) {
+        if (!isActiveTask(this.#state, task) || task.state !== "running" || !task.activeRunId) {
           return this.#reject("invalid_state", `Task ${taskId} is not running`);
         }
         const duplicateOpenQuestion = [...this.#state.questions.values()].some(
@@ -172,7 +191,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.activeRunId !== runId) {
+        if (!isActiveTask(this.#state, task) || task.activeRunId !== runId) {
           return this.#reject("stale_run", `Run ${runId} is not active for task ${taskId}`);
         }
         const event = this.#event(
@@ -212,8 +231,30 @@ export class TaskController {
       () => {
         const current = this.#state.tasks.get(taskId);
         if (!current) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (current.id !== this.#state.activeTaskId || current.state !== "running" || !current.activeRunId) {
+        if (!isActiveTask(this.#state, current) || current.state !== "running" || !current.activeRunId) {
           return this.#reject("invalid_state", `Task ${taskId} is not running`);
+        }
+
+        if (isScoutSpec(current.spec) && toolLooksMutating(toolName, input)) {
+          const summary = "Scout lanes are read-only; mutating tools are denied";
+          const denied = this.#event(
+            "policy.decisionRecorded",
+            {
+              category: "unsupported",
+              summary,
+              effectFingerprint: assessment.effectFingerprint,
+              toolName: assessment.toolName,
+              decision: "rejected",
+            },
+            signalId,
+            current,
+            current.activeRunId,
+            "policy",
+          );
+          return {
+            result: { status: "rejected", code: "scout_read_only", explanation: summary },
+            events: [denied],
+          };
         }
 
         const approved = [...this.#state.confirmations.values()].find(
@@ -345,7 +386,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.activeRunId !== artifact.runId) {
+        if (!isActiveTask(this.#state, task) || task.activeRunId !== artifact.runId) {
           return this.#reject("stale_run", `Artifact ${artifact.id} does not belong to the active task run`);
         }
         const event = this.#event(
@@ -390,7 +431,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || !task.activeRunId || task.state !== "running") {
+        if (!isActiveTask(this.#state, task) || !task.activeRunId || task.state !== "running") {
           return this.#reject("stale_run", `Task ${taskId} has no running slot for a workspace conflict`);
         }
         const runId = task.activeRunId;
@@ -436,45 +477,58 @@ export class TaskController {
         createdAt: this.#now(),
       },
       () => {
-        const taskId = this.#state.activeTaskId;
-        if (!taskId) return this.#reject("nothing_to_recover", "No task owns the active slot");
-        const task = this.#requiredTask(taskId);
-        if (!(task.state === "running" || task.state === "pause_requested") || !task.activeRunId) {
-          return this.#reject("nothing_to_recover", `Task ${taskId} is already ${task.state}`);
+        const recoverable = [
+          ...this.#state.activeByRepository.values(),
+          ...this.#state.scoutByRepository.values(),
+        ]
+          .map((taskId) => this.#requiredTask(taskId))
+          .filter((task) =>
+            (task.state === "running" || task.state === "pause_requested") && !!task.activeRunId
+          );
+        if (recoverable.length === 0) {
+          return this.#reject("nothing_to_recover", "No task owns an active slot");
         }
 
-        const runId = task.activeRunId;
-        const interrupted = this.#event(
-          "run.interrupted",
-          { runId, reason: "daemon restarted with an unfinished run" },
-          recoveryId,
-          task,
-          runId,
-        );
-        const recoveryBoundary = task.codingSession
-          ? this.#event(
-              "coder.recoveryBoundary",
-              {
-                sessionId: task.codingSession.id,
-                runId,
-                reason: "Daemon recovery stopped at an unknown in-flight tool boundary; no tool call was replayed",
-                unknownToolCall: true,
-              },
+        const events: NewDomainEvent[] = [];
+        for (const task of recoverable) {
+          const runId = task.activeRunId!;
+          events.push(
+            this.#event(
+              "run.interrupted",
+              { runId, reason: "daemon restarted with an unfinished run" },
               recoveryId,
               task,
               runId,
-              "coder",
-            )
-          : null;
-        const paused = this.#event(
-          "task.paused",
-          { runId, reason: "recovery requires explicit resume" },
-          recoveryId,
-          task,
-          runId,
-        );
-        if (recoveryBoundary) return this.#accept([interrupted, recoveryBoundary, paused], task.id);
-        return this.#accept([interrupted, paused], task.id);
+            ),
+          );
+          if (task.codingSession) {
+            events.push(
+              this.#event(
+                "coder.recoveryBoundary",
+                {
+                  sessionId: task.codingSession.id,
+                  runId,
+                  reason: "Daemon recovery stopped at an unknown in-flight tool boundary; no tool call was replayed",
+                  unknownToolCall: true,
+                },
+                recoveryId,
+                task,
+                runId,
+                "coder",
+              ),
+            );
+          }
+          events.push(
+            this.#event(
+              "task.paused",
+              { runId, reason: "recovery requires explicit resume" },
+              recoveryId,
+              task,
+              runId,
+            ),
+          );
+        }
+        return this.#accept(events, recoverable[0]!.id);
       },
     );
 
@@ -508,22 +562,25 @@ export class TaskController {
         return this.#moveQueue(command);
       case "approval.resolve":
         return this.#resolveApproval(command);
+      case "task.openPullRequest":
+        return this.#openPullRequestCommand(command);
     }
   }
 
   #submit(command: Extract<Command, { type: "task.submit" }>): CommandDecision {
     const taskId = this.#createId();
-    const spec = structuredClone(command.payload) as TaskSpec;
+    const spec = normalizeTaskSpec(structuredClone(command.payload) as TaskSpec);
+    const scout = isScoutSpec(spec);
     const created = this.#event(
       "task.created",
       { spec, revision: 1 },
       command.id,
       { id: taskId, repositoryId: spec.repositoryId },
     );
-    const queuePosition = spec.codingProfileId === "fast"
+    const queuePosition = scout
       ? this.#state.queue.length
       : this.#state.queue.findIndex((queuedTaskId) =>
-        this.#requiredTask(queuedTaskId).spec.codingProfileId === "fast"
+        isScoutSpec(this.#requiredTask(queuedTaskId).spec)
       );
     const enqueued = this.#event(
       "task.enqueued",
@@ -533,7 +590,10 @@ export class TaskController {
     );
     const events: NewDomainEvent[] = [created, enqueued];
 
-    if (!this.#state.activeTaskId) {
+    const laneFree = scout
+      ? !this.#state.scoutByRepository.has(spec.repositoryId)
+      : !this.#state.activeByRepository.has(spec.repositoryId);
+    if (laneFree && this.#underConcurrencyBudget()) {
       events.push(
         this.#event(
           "task.started",
@@ -552,7 +612,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (task.id !== this.#state.activeTaskId || task.state !== "running") {
+    if (!isActiveTask(this.#state, task) || task.state !== "running") {
       return this.#reject("invalid_state", `Task ${task.id} is not the running task`);
     }
 
@@ -571,7 +631,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (!(task.state === "paused" || task.state === "awaiting_user") || task.id !== this.#state.activeTaskId) {
+    if (!(task.state === "paused" || task.state === "awaiting_user") || !isActiveTask(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} must be paused or awaiting input before revision`);
     }
     if (command.payload.spec.repositoryId !== task.repositoryId) {
@@ -584,7 +644,7 @@ export class TaskController {
       {
         previousRevision: task.revision,
         revision,
-        spec: structuredClone(command.payload.spec) as TaskSpec,
+        spec: normalizeTaskSpec(structuredClone(command.payload.spec) as TaskSpec),
       },
       command.id,
       task,
@@ -597,7 +657,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (!(task.state === "paused" || task.state === "awaiting_user") || task.id !== this.#state.activeTaskId) {
+    if (!(task.state === "paused" || task.state === "awaiting_user") || !isActiveTask(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} does not own a resumable active slot`);
     }
 
@@ -660,7 +720,7 @@ export class TaskController {
       question.state !== "open" ||
       question.taskRevision !== task.revision ||
       task.state !== "awaiting_user" ||
-      task.id !== this.#state.activeTaskId
+      !isActiveTask(this.#state, task)
     ) {
       return this.#reject("stale_question", "This question is stale or was already answered");
     }
@@ -698,7 +758,7 @@ export class TaskController {
       return this.#reject("terminal_task", `Task ${task.id} is already ${task.state}`);
     }
 
-    const wasActive = task.id === this.#state.activeTaskId;
+    const wasActive = isActiveTask(this.#state, task);
     const events: NewDomainEvent[] = [
       this.#event(
         "task.cancelled",
@@ -709,7 +769,7 @@ export class TaskController {
       ),
     ];
     if (wasActive) {
-      const startNext = this.#startNextEvent(command.id);
+      const startNext = this.#startNextEvent(command.id, task.repositoryId, task.id);
       if (startNext) events.push(startNext);
     }
     return this.#accept(events, task.id);
@@ -742,6 +802,87 @@ export class TaskController {
     return this.#accept([event], task.id);
   }
 
+  #openPullRequestCommand(
+    command: Extract<Command, { type: "task.openPullRequest" }>,
+  ): CommandDecision {
+    const task = this.#state.tasks.get(command.payload.taskId);
+    if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
+    const revisionConflict = this.#checkRevision(task, command.expectedRevision);
+    if (revisionConflict) return revisionConflict;
+    if (task.state !== "completed") {
+      return this.#reject("invalid_state", `Task ${task.id} must be completed before opening a pull request`);
+    }
+    if (!taskAllowsOpenPullRequestFromSpec(task.spec)) {
+      return this.#reject(
+        "pr_not_authorized",
+        `Task ${task.id} needs delivery pull_request or allow_open_pull_request`,
+      );
+    }
+    const linkGroupId = task.spec.linkGroupId;
+    const siblings = linkGroupId
+      ? [...this.#state.tasks.values()]
+        .filter((candidate) =>
+          candidate.id !== task.id &&
+          candidate.spec.linkGroupId === linkGroupId &&
+          typeof candidate.pullRequestUrl === "string" &&
+          candidate.pullRequestUrl.length > 0
+        )
+        .map((candidate) => ({
+          repositoryId: candidate.repositoryId,
+          url: candidate.pullRequestUrl!,
+          title: candidate.spec.objective,
+        }))
+      : [];
+    const prInput: OpenPullRequestInput = {
+      repositoryId: task.repositoryId,
+      title: command.payload.title,
+      body: withLinkedPullRequestCrossRefs(command.payload.body, siblings),
+      baseBranch: command.payload.baseBranch,
+      headBranch: command.payload.headBranch,
+      draft: command.payload.draft,
+    };
+    const confirmationId = this.#createId();
+    const effectFingerprint = pullRequestEffectFingerprint(prInput);
+    this.#pendingPullRequests.set(confirmationId, prInput);
+    const requested = this.#event(
+      "pullRequest.requested",
+      {
+        confirmationId,
+        title: prInput.title,
+        body: prInput.body,
+        baseBranch: prInput.baseBranch,
+        headBranch: prInput.headBranch,
+        draft: prInput.draft,
+        provider: "github",
+      },
+      command.id,
+      task,
+    );
+    const approval = this.#event(
+      "approval.requested",
+      {
+        confirmationId,
+        revision: task.revision,
+        category: "external_publication",
+        summary: `Open GitHub pull request: ${prInput.title}`,
+        effectFingerprint,
+        toolName: "open_pull_request",
+      },
+      command.id,
+      task,
+      undefined,
+      "policy",
+    );
+    return {
+      result: {
+        status: "confirmation_required",
+        confirmationId,
+        summary: `Open GitHub pull request: ${prInput.title}`,
+      },
+      events: [requested, approval],
+    };
+  }
+
   #resolveApproval(command: Extract<Command, { type: "approval.resolve" }>): CommandDecision {
     const confirmation = this.#state.confirmations.get(command.payload.confirmationId);
     if (!confirmation) {
@@ -754,7 +895,74 @@ export class TaskController {
     if (confirmation.taskRevision !== task.revision || confirmation.state !== "pending") {
       return this.#reject("stale_confirmation", "This confirmation is stale or was already resolved");
     }
-    if (task.state !== "awaiting_user" || task.id !== this.#state.activeTaskId) {
+
+    if (confirmation.toolName === "open_pull_request") {
+      if (task.state !== "completed") {
+        return this.#reject("invalid_state", `Task ${task.id} must remain completed for pull request approval`);
+      }
+      const pending = this.#pendingPullRequests.get(confirmation.id);
+      if (!pending) {
+        return this.#reject("stale_confirmation", "Pull request request is no longer pending");
+      }
+      const resolved = this.#event(
+        "approval.resolved",
+        { confirmationId: confirmation.id, revision: task.revision, decision: command.payload.decision },
+        command.id,
+        task,
+        undefined,
+        "policy",
+      );
+      if (command.payload.decision !== "approve") {
+        this.#pendingPullRequests.delete(confirmation.id);
+        const failed = this.#event(
+          "pullRequest.failed",
+          { confirmationId: confirmation.id, error: "User rejected pull request publication", provider: "github" },
+          command.id,
+          task,
+        );
+        return this.#accept([resolved, failed], task.id);
+      }
+      const outcome = this.#openPullRequest(pending);
+      this.#pendingPullRequests.delete(confirmation.id);
+      const consumed = this.#event(
+        "approval.consumed",
+        {
+          confirmationId: confirmation.id,
+          revision: task.revision,
+          effectFingerprint: confirmation.effectFingerprint,
+        },
+        command.id,
+        task,
+        undefined,
+        "policy",
+      );
+      if (!outcome.ok) {
+        const failed = this.#event(
+          "pullRequest.failed",
+          { confirmationId: confirmation.id, error: outcome.error, provider: "github" },
+          command.id,
+          task,
+        );
+        return this.#accept([resolved, consumed, failed], task.id);
+      }
+      const opened = this.#event(
+        "pullRequest.opened",
+        {
+          confirmationId: confirmation.id,
+          url: outcome.url,
+          title: pending.title,
+          baseBranch: pending.baseBranch,
+          headBranch: pending.headBranch,
+          draft: pending.draft,
+          provider: "github",
+        },
+        command.id,
+        task,
+      );
+      return this.#accept([resolved, consumed, opened], task.id);
+    }
+
+    if (task.state !== "awaiting_user" || !isActiveTask(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} is not awaiting this approval`);
     }
 
@@ -809,7 +1017,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || !task.activeRunId) {
+        if (!isActiveTask(this.#state, task) || !task.activeRunId) {
           return this.#reject("invalid_state", `Task ${task.id} has no active run`);
         }
         if (!(task.state === "running" || task.state === "pause_requested")) {
@@ -832,7 +1040,7 @@ export class TaskController {
           if (!validation.valid) return this.#reject("verification_incomplete", validation.explanation);
         }
         const events: NewDomainEvent[] = [finished];
-        const startNext = this.#startNextEvent(signalId);
+        const startNext = this.#startNextEvent(signalId, task.repositoryId, task.id);
         if (startNext) events.push(startNext);
         return this.#accept(events, task.id);
       },
@@ -842,8 +1050,29 @@ export class TaskController {
     return execution.result;
   }
 
-  #startNextEvent(correlationId: string): NewDomainEvent<"task.started"> | null {
-    const nextTaskId = this.#state.queue[0];
+  #startNextEvent(
+    correlationId: string,
+    repositoryId: string,
+    releasingTaskId: string,
+  ): NewDomainEvent<"task.started"> | null {
+    if (!this.#underConcurrencyBudget(releasingTaskId)) return null;
+
+    const pick = (
+      scout: boolean,
+      sameRepositoryOnly: boolean,
+    ): string | undefined =>
+      this.#state.queue.find((queuedTaskId) => {
+        const queued = this.#requiredTask(queuedTaskId);
+        if (isScoutSpec(queued.spec) !== scout) return false;
+        if (sameRepositoryOnly && queued.repositoryId !== repositoryId) return false;
+        return this.#laneFreeFor(queued, releasingTaskId);
+      });
+
+    const nextTaskId =
+      pick(false, true) ??
+      pick(true, true) ??
+      pick(false, false) ??
+      pick(true, false);
     if (!nextTaskId) return null;
     const nextTask = this.#requiredTask(nextTaskId);
     const runId = this.#createId();
@@ -854,6 +1083,26 @@ export class TaskController {
       nextTask,
       runId,
     );
+  }
+
+  #liveAgentCount(releasingTaskId?: string): number {
+    let count = this.#state.activeByRepository.size + this.#state.scoutByRepository.size;
+    if (releasingTaskId && isActiveTask(this.#state, this.#requiredTask(releasingTaskId))) {
+      count -= 1;
+    }
+    return count;
+  }
+
+  #underConcurrencyBudget(releasingTaskId?: string): boolean {
+    return this.#liveAgentCount(releasingTaskId) < maxConcurrentAgents();
+  }
+
+  #laneFreeFor(task: TaskRecord, releasingTaskId: string): boolean {
+    const scout = isScoutSpec(task.spec);
+    const owner = scout
+      ? this.#state.scoutByRepository.get(task.repositoryId)
+      : this.#state.activeByRepository.get(task.repositoryId);
+    return !owner || owner === releasingTaskId;
   }
 
   #requiredTask(taskId: string): TaskRecord {

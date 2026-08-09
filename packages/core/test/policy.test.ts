@@ -13,6 +13,8 @@ describe("assessToolCall", () => {
 
   test("requires exact approval for external and out-of-repository effects", () => {
     const publication = assessToolCall("bash", { command: "git push origin main" }, repository);
+    const prCreate = assessToolCall("bash", { command: "gh pr create --title x --body y" }, repository);
+    expect(prCreate).toMatchObject({ tier: "visual_approval", category: "external_publication" });
     const outsideWrite = assessToolCall("write", { path: "/tmp/other/file.ts", content: "unsafe" }, repository);
     const outsideEdit = assessToolCall(
       "edit",

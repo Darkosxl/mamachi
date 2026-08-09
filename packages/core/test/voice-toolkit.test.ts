@@ -45,6 +45,7 @@ function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
     workspaceConflict: null,
     pendingQuestion: null,
     specHistory: [],
+    pullRequestUrl: null,
     ...overrides,
   };
 }
@@ -53,6 +54,8 @@ function makeSnapshot(tasks: TaskRecord[] = [makeTask()]): ControllerSnapshot {
   return {
     seq: 1,
     activeTaskId: tasks[0]?.id ?? null,
+    activeTaskIds: [],
+      scoutTaskIds: [],
     queue: tasks.map((task) => task.id),
     tasks,
     runs: [],
@@ -146,6 +149,8 @@ describe("createVoiceToolkit", () => {
       "ask_coder",
       "propose_task_change",
       "control_task",
+      "spin_worktree",
+      "remove_worktree",
       "manage_queue",
       "resolve_confirmation",
       "remember_fact",
@@ -157,6 +162,7 @@ describe("createVoiceToolkit", () => {
       "capture_screen_context",
       "control_computer",
       "resolve_computer_control",
+      "open_pull_request",
       "mute_mamachi",
     ]);
     expect(toolkit.tools().every((tool) => tool.type === "function" && tool.parameters["type"] === "object")).toBe(true);
@@ -252,6 +258,8 @@ describe("createVoiceToolkit", () => {
         constraints: [],
         attachmentIds: [],
         codingProfileId: null,
+        delivery: "working_tree",
+        linkGroupId: null,
       }),
     ).rejects.toThrow("acceptanceCriteria must contain at least one item");
     await expect(
@@ -262,6 +270,8 @@ describe("createVoiceToolkit", () => {
         constraints: [],
         attachmentIds: [],
         codingProfileId: null,
+        delivery: "working_tree",
+        linkGroupId: null,
       }),
     ).rejects.toThrow("acceptanceCriteria must be an array of non-empty strings");
     await expect(toolkit.execute("get_task_status", { taskId: 42, view: "brief" })).rejects.toThrow(
@@ -473,6 +483,8 @@ describe("createVoiceToolkit", () => {
       constraints: [],
       attachmentIds: ["ctx-1"],
       codingProfileId: null,
+      delivery: "working_tree",
+      linkGroupId: null,
     }));
     expect(result["status"]).toBe("accepted");
     expect(commands[0]).toMatchObject({ type: "task.submit", actor: "voice" });

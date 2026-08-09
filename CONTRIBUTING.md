@@ -132,9 +132,10 @@ drives a fake NDJSON stream end to end.
 
 **Difficulty: medium-high.**
 
-Two exist: `RealtimeBridge` (OpenAI Realtime, speech-to-speech) and
-`CascadeBridge` (ElevenLabs STT → OpenAI Responses → ElevenLabs TTS). A local
-engine, a different provider, or a text-only bridge all fit.
+Three exist: `RealtimeBridge` (OpenAI Realtime), `CascadeBridge` (ElevenLabs
+STT → OpenAI Responses → ElevenLabs TTS), and `GrokBridge` (xAI
+`grok-voice-latest`, a thin Realtime-compatible wrapper). A local engine, a
+different provider, or a text-only bridge all fit.
 
 Start at `packages/core/src/voice-bridge.ts` — it is pure contract and imports
 neither bridge.

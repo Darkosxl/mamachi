@@ -16,6 +16,8 @@ import {
   type WorkspaceConflict,
 } from "./workspace-guard.ts";
 import { fingerprintToolEffect } from "./policy.ts";
+import { looksLikeRateLimit } from "./task-lanes.ts";
+import { gitWritableRoots } from "./worktree.ts";
 
 export type ExternalCodingBackend = Exclude<CodingBackend, "omp">;
 
@@ -237,9 +239,8 @@ function taskAllowsGitMetadataWrite(task: TaskRecord): boolean {
   )) {
     return false;
   }
-  return [task.spec.objective, ...task.spec.acceptanceCriteria].some((requirement) =>
-    /\b(?:commit|commits|committed|committing|stage|staged|staging)\b/i.test(requirement)
-  );
+  const delivery = task.spec.delivery ?? "working_tree";
+  return delivery === "commit" || delivery === "pull_request";
 }
 
 function taskPrompt(
@@ -330,6 +331,7 @@ export class ExternalCliRunner {
   #policyServer: PolicyHookServer | null = null;
   readonly #authorizedToolIds = new Set<string>();
   readonly #authorizedEffects = new Map<string, number>();
+  readonly #pendingBoundaryNotes: string[] = [];
 
   constructor(options: ExternalCliRunnerOptions) {
     this.#options = options;
@@ -350,12 +352,17 @@ export class ExternalCliRunner {
     return false;
   }
 
-  async steer(): Promise<boolean> {
-    return false;
+  /** Queue for the next process turn — Codex/Claude have no in-turn steer channel. */
+  async steer(taskId: string, clarification: string): Promise<boolean> {
+    if (taskId !== this.#taskId) return false;
+    this.#pendingBoundaryNotes.push(`Safe clarification for the current specification: ${clarification}`);
+    return true;
   }
 
-  async followUp(): Promise<boolean> {
-    return false;
+  async followUp(taskId: string, addition: string): Promise<boolean> {
+    if (taskId !== this.#taskId) return false;
+    this.#pendingBoundaryNotes.push(`Non-urgent addition within the current specification: ${addition}`);
+    return true;
   }
 
   handleEvents(events: readonly DomainEvent[]): void {
@@ -443,7 +450,7 @@ export class ExternalCliRunner {
           "Continue the same task. Do not reinterpret this as a broader specification amendment.",
         ].join("\n")
       : taskPrompt(task, resumed, this.#options.getArtifacts?.(task.spec.attachmentIds) ?? []);
-    await this.#runTurn(task, generation, prompt, 0);
+    await this.#runTurn(task, generation, prompt, 0, 0);
   }
 
   async #runTurn(
@@ -451,6 +458,7 @@ export class ExternalCliRunner {
     generation: number,
     prompt: string,
     completionAttempt: number,
+    rateLimitAttempt: number,
   ): Promise<void> {
     if (generation !== this.#generation || task.id !== this.#taskId || !task.activeRunId) return;
     this.#resetTurnObservations();
@@ -552,6 +560,21 @@ export class ExternalCliRunner {
       const error = this.#resultError ?? (exitCode === 0 ? null : stderr || `${this.#backend} exited with code ${exitCode}`);
       await this.#recordTurnEvidence(task, turnId, turn.changedFiles, error);
       if (error) {
+        if (looksLikeRateLimit(error) && rateLimitAttempt < 2) {
+          const delayMs = 1_500 * (rateLimitAttempt + 1);
+          this.#options.emit("coder.rate_limited", {
+            taskId: task.id,
+            backend: this.#backend,
+            attempt: rateLimitAttempt + 1,
+            retryInMs: delayMs,
+          });
+          await Bun.sleep(delayMs);
+          const latest = this.#options.getTask(task.id);
+          if (latest?.state === "running" && generation === this.#generation) {
+            await this.#runTurn(latest, generation, prompt, completionAttempt, rateLimitAttempt + 1);
+          }
+          return;
+        }
         await this.#fail(task, this.#actionableError(error));
         return;
       }
@@ -577,6 +600,16 @@ export class ExternalCliRunner {
         return;
       }
 
+      const boundaryNotes = this.#pendingBoundaryNotes.splice(0).join("\n\n");
+      if (boundaryNotes) {
+        const latest = this.#options.getTask(task.id);
+        if (latest?.state === "running") {
+          await this.#workspaceGuard.reconcile();
+          await this.#runTurn(latest, generation, boundaryNotes, completionAttempt, 0);
+          return;
+        }
+      }
+
       const completion = await this.#options.onComplete(task.id, summary, [...this.#evidenceIds]);
       if (completion.status === "rejected" && completion.code === "verification_incomplete" && completionAttempt < 2) {
         this.#options.emit("coder.verification_required", {
@@ -596,6 +629,7 @@ export class ExternalCliRunner {
               "Inspect the current working tree, run the smallest authoritative verification that covers the work, fix any failure, then report the final result.",
             ].join("\n"),
             completionAttempt + 1,
+            0,
           );
           return;
         }
@@ -738,6 +772,7 @@ export class ExternalCliRunner {
     policyHookCommand: string,
   ): string[] {
     const gitMetadataWriteAllowed = taskAllowsGitMetadataWrite(task);
+    const writableRoots = gitMetadataWriteAllowed ? gitWritableRoots(task.repositoryId) : [];
     if (this.#backend === "codex") {
       const hookConfig = [
         "{ matcher = \".*\", hooks = [",
@@ -754,10 +789,11 @@ export class ExternalCliRunner {
         'sandbox_mode="workspace-write"',
         "-c",
         'approval_policy="never"',
-        ...(gitMetadataWriteAllowed
-          ? ["-c", `sandbox_workspace_write.writable_roots=[${JSON.stringify(join(task.repositoryId, ".git"))}]`]
+        ...(writableRoots.length > 0
+          ? ["-c", `sandbox_workspace_write.writable_roots=[${writableRoots.map((root) => JSON.stringify(root)).join(",")}]`]
           : []),
       ];
+      const addDirs = writableRoots.flatMap((root) => ["--add-dir", root]);
       if (this.#sessionId) {
         return [
           executable,
@@ -776,7 +812,7 @@ export class ExternalCliRunner {
         "exec",
         "--json",
         ...policyArguments,
-        ...(gitMetadataWriteAllowed ? ["--add-dir", join(task.repositoryId, ".git")] : []),
+        ...addDirs,
         "--skip-git-repo-check",
         ...(model ? ["--model", model] : []),
         "-",

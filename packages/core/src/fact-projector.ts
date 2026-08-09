@@ -57,7 +57,9 @@ export class FactProjector {
     const tasks = snapshot.tasks.map((task) => this.projectTask(task, snapshot.seq));
     return {
       seq: snapshot.seq,
-      activeTask: tasks.find((facts) => facts.taskId === snapshot.activeTaskId) ?? null,
+      activeTask: tasks.find((facts) =>
+        snapshot.activeTaskIds?.includes(facts.taskId) || facts.taskId === snapshot.activeTaskId
+      ) ?? null,
       tasks,
     };
   }

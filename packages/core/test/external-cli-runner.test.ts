@@ -11,6 +11,7 @@ import {
   type ExternalCodingBackend,
 } from "../src/external-cli-runner.ts";
 import { defaultRuntimeSettings } from "../src/model-router.ts";
+import { gitWritableRoots } from "../src/worktree.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -58,6 +59,7 @@ function createTask(repositoryId: string, backend?: ExternalCodingBackend): Task
       : null,
     pendingQuestion: null,
     specHistory: [{ revision: 1, objective: "Report the fixture result", revisedAt: new Date(0).toISOString() }],
+    pullRequestUrl: null,
   };
 }
 
@@ -265,6 +267,7 @@ describe("ExternalCliRunner", () => {
     task.spec.objective = "Commit all current uncommitted changes";
     task.spec.acceptanceCriteria = ["All current changes are committed with an agent-selected message"];
     task.spec.constraints = ["Do not modify files beyond what is needed to commit existing changes"];
+    task.spec.delivery = "commit";
     const argumentsPath = join(repository, "captured-arguments");
     const promptPath = join(repository, "captured-prompt");
     const environmentPath = join(repository, "captured-environment");
@@ -335,7 +338,7 @@ describe("ExternalCliRunner", () => {
       expect(argumentsList).toContain('approval_policy="never"');
       expect(argumentsList.some((argument) => argument.startsWith("hooks.PreToolUse="))).toBeTrue();
       expect(argumentsList).toContain("--add-dir");
-      expect(argumentsList[argumentsList.indexOf("--add-dir") + 1]).toBe(join(repository, ".git"));
+      expect(argumentsList[argumentsList.indexOf("--add-dir") + 1]).toBe(gitWritableRoots(repository)[0]);
       expect(argumentsList).not.toContain("resume");
       expect(argumentsList).not.toContain("codex-existing-session");
       const prompt = readFileSync(promptPath, "utf8");

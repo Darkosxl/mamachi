@@ -71,6 +71,8 @@ describe("RealtimeBridge", () => {
     const snapshot: ControllerSnapshot = {
       seq: 0,
       activeTaskId: null,
+      activeTaskIds: [],
+      scoutTaskIds: [],
       queue: [],
       tasks: [],
       runs: [],
@@ -142,6 +144,8 @@ describe("RealtimeBridge", () => {
       "ask_coder",
       "propose_task_change",
       "control_task",
+      "spin_worktree",
+      "remove_worktree",
       "manage_queue",
       "resolve_confirmation",
       "remember_fact",
@@ -153,6 +157,7 @@ describe("RealtimeBridge", () => {
       "capture_screen_context",
       "control_computer",
       "resolve_computer_control",
+      "open_pull_request",
       "mute_mamachi",
     ]);
     const computerTool = toolList.find((tool) => tool["name"] === "control_computer");
@@ -215,6 +220,8 @@ describe("RealtimeBridge", () => {
                 constraints: ["Change only the selected file"],
                 attachmentIds: [],
                 codingProfileId: null,
+                delivery: "working_tree",
+                linkGroupId: null,
               }),
             },
           ],
@@ -303,6 +310,8 @@ describe("RealtimeBridge", () => {
       getSnapshot: () => ({
         seq: 0,
         activeTaskId: null,
+        activeTaskIds: [],
+      scoutTaskIds: [],
         queue: [],
         tasks: [],
         runs: [],
@@ -377,6 +386,8 @@ describe("RealtimeBridge", () => {
       getSnapshot: () => ({
         seq: 0,
         activeTaskId: null,
+        activeTaskIds: [],
+      scoutTaskIds: [],
         queue: [],
         tasks: [],
         runs: [],
@@ -438,7 +449,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("wait_for_user must not execute a coding command");
       },
@@ -528,7 +540,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("get_workspace must not execute a coding command");
       },
@@ -587,7 +600,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("barge-in must not execute a coding command");
       },
@@ -677,7 +691,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("cancel race must not execute a coding command");
       },
@@ -752,7 +767,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("text chat must not execute a coding command");
       },
@@ -831,7 +847,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async (command) => {
         commands.push(command);
         return { status: "accepted", eventId: Bun.randomUUIDv7(), taskId: Bun.randomUUIDv7() };
@@ -883,6 +900,7 @@ describe("RealtimeBridge", () => {
         objective: "Research the web for: confirmed upcoming fixtures",
         revisedAt: new Date(0).toISOString(),
       }],
+      pullRequestUrl: null,
     };
     const functionOutput = Promise.withResolvers<Record<string, unknown>>();
     let responseCreates = 0;
@@ -935,6 +953,8 @@ describe("RealtimeBridge", () => {
       getSnapshot: () => ({
         seq: 1,
         activeTaskId: null,
+        activeTaskIds: [],
+      scoutTaskIds: [],
         queue: [taskId],
         tasks: [duplicateTask],
         runs: [],
@@ -1010,7 +1030,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async (command) => {
         commands.push(command);
         return { status: "accepted", eventId: Bun.randomUUIDv7(), taskId: Bun.randomUUIDv7() };
@@ -1075,7 +1096,8 @@ describe("RealtimeBridge", () => {
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       initiallyEngaged: false,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 8, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 8, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("sleep brief must not execute another command");
       },
@@ -1195,7 +1217,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 7, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 7, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("completion announcements must not execute another command");
       },
@@ -1272,7 +1295,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("question announcements must not execute a command");
       },
@@ -1344,6 +1368,8 @@ describe("RealtimeBridge", () => {
       getSnapshot: () => ({
         seq: 1,
         activeTaskId: taskId,
+        activeTaskIds: [],
+      scoutTaskIds: [],
         queue: [],
         tasks: [],
         runs: [],
@@ -1420,7 +1446,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("overlay controls must not execute a coding command");
       },
@@ -1503,7 +1530,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("computer and app controls must not execute a coding command");
       },
@@ -1577,7 +1605,8 @@ describe("RealtimeBridge", () => {
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
-      getSnapshot: () => ({ seq: 0, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] }),
+      getSnapshot: () => ({ seq: 0, activeTaskId: null, activeTaskIds: [],
+      scoutTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] }),
       executeCommand: async () => {
         throw new Error("queued briefs must not execute a coding command");
       },
@@ -1731,10 +1760,13 @@ test("section 16 handlers enforce correlation, ownership, revisions, queue comma
     workspaceConflict: null,
     pendingQuestion: "Which API?",
     specHistory: [],
+    pullRequestUrl: null,
   };
   const snapshot: ControllerSnapshot = {
     seq: 1,
     activeTaskId: task.id,
+    activeTaskIds: [],
+      scoutTaskIds: [],
     queue: ["queued-1", task.id],
     tasks: [task],
     runs: [],
@@ -1916,7 +1948,7 @@ test("section 16 handlers enforce correlation, ownership, revisions, queue comma
   expect(task.spec.acceptanceCriteria).toContain("JSON inputs pass");
   expect(task.spec.constraints).toContain("Requested change: Also support JSON");
   expect(task.spec.constraints).toContain("Do not add dependencies");
-  await invoke("control_task", { taskId: task.id, action: "cancel" });
+  await invoke("control_task", { taskId: task.id, name: null, action: "cancel" });
   expect(commands.at(-1)).toMatchObject({ type: "task.cancel", expectedRevision: 2 });
   await invoke("manage_queue", { taskId: "queued-1", operation: "move_first", anchorTaskId: null });
   expect(commands.at(-1)).toMatchObject({

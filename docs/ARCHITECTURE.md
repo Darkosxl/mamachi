@@ -56,8 +56,8 @@ backends), and **VS Code**.
 `packages/protocol/src/index.ts` holds hand-written `as const` JSON Schemas:
 
 - `IdSchema` — UUIDv7 pattern, enforced on every command and event id
-- `CommandSchema` — a `oneOf` over the **8** user-issuable commands
-- `EventPayloadSchemas` — **24** domain event payloads
+- `CommandSchema` — a `oneOf` over the **9** user-issuable commands
+- `EventPayloadSchemas` — **27** domain event payloads
 - `ActionResultSchema`, `TaskSpecSchema`, `EffectFingerprintSchema`,
   `DomainEventEnvelopeSchema`
 
@@ -73,7 +73,8 @@ because **source text must never enter an event payload**.
 ### 3.2 The command set
 
 `task.submit`, `task.requestPause`, `task.revise`, `task.resume`,
-`task.answerQuestion`, `task.cancel`, `queue.move`, `approval.resolve`.
+`task.answerQuestion`, `task.cancel`, `queue.move`, `approval.resolve`,
+`task.openPullRequest`.
 
 Shape: `{id, type, actor, expectedRevision, payload}` where
 `actor ∈ {user, voice, ui, vscode, coder}`. `expectedRevision` is `null` for
@@ -81,13 +82,14 @@ Shape: `{id, type, actor, expectedRevision, payload}` where
 
 ### 3.3 The event set
 
-24 types: `task.created`, `task.enqueued`, `task.started`, `task.pauseRequested`,
+27 types: `task.created`, `task.enqueued`, `task.started`, `task.pauseRequested`,
 `task.paused`, `task.awaitingUser`, `task.questionAsked`, `task.questionAnswered`,
 `coder.sessionBound`, `coder.recoveryBoundary`, `task.specRevised`,
 `task.resumed`, `task.completed`, `task.failed`, `task.cancelled`,
 `run.interrupted`, `artifact.created`, `workspace.conflictDetected`,
 `workspace.conflictResolved`, `policy.decisionRecorded`, `approval.requested`,
-`approval.resolved`, `approval.consumed`, `queue.reordered`.
+`approval.resolved`, `approval.consumed`, `queue.reordered`,
+`pullRequest.requested`, `pullRequest.opened`, `pullRequest.failed`.
 
 ### 3.4 Codegen — the rule you must follow
 
@@ -224,11 +226,11 @@ States: `queued | running | pause_requested | paused | awaiting_user |
 completed | failed | cancelled`. A **run** is one execution segment under one
 task-spec revision; every resume, answer, and approval mints a fresh `runId`.
 
-**One mutating job, globally.** Three mechanisms enforce it: `activeTaskId` is a
-single slot; `#submit` only emits `task.started` when the slot is free; and
-handoff is atomic — `#finishTask` and `#cancel` emit the next task's
-`task.started` *in the same transaction* as the terminal event. No scheduler
-tick, no race window.
+**One mutating job per registered repository.** `activeByRepository` maps each
+repository path to at most one active task id. `#submit` emits `task.started`
+when that repo's slot is free; `#finishTask` and `#cancel` atomically start the
+next queued task *for the same repository*. Distinct repos may run in parallel.
+Snapshot still exposes `activeTaskId` (first active) plus `activeTaskIds`.
 
 **Queue priority.** A task with `spec.codingProfileId === "fast"` appends to the
 end. Anything else inserts before the first queued fast task, so substantive
@@ -557,8 +559,8 @@ deliberate, narrow escalation.
 
 Pure contract plus constants; it imports neither bridge. Start here.
 
-- `voiceEngines = ["realtime", "cascade"]` — `parseRuntimeSettings` derives its
-  validation from this
+- `voiceEngines = ["realtime", "cascade", "grok"]` — `parseRuntimeSettings`
+  derives its validation from this
 - `interface VoiceBridge` — 12 members the daemon drives: `connect`,
   `disconnect`, `appendAudio`, `setEngaged`, `interrupt`, `setResponseMode`,
   `sendText`, `captureContext`, `discardContext`, `handleTaskEvents`,
@@ -572,7 +574,7 @@ Pure contract plus constants; it imports neither bridge. Start here.
 `VoiceFunctionTool` is deliberately the OpenAI *Responses* shape, which the
 Realtime API also accepts — one definition serves both engines.
 
-### 6.2 The two engines
+### 6.2 The engines
 
 **`CascadeBridge implements VoiceBridge`** — ElevenLabs Scribe v2 Realtime STT →
 OpenAI Responses (`gpt-5.5`, reasoning effort `none`) → ElevenLabs Flash v2.5
@@ -581,6 +583,10 @@ TTS.
 **`RealtimeBridge implements VoiceBridge`** — OpenAI Realtime WebSocket, 24 kHz
 duplex PCM, server VAD, `create_response: false` so the bridge drives generation
 itself.
+
+**`GrokBridge implements VoiceBridge`** — thin wrapper over `RealtimeBridge`
+pointed at `wss://api.x.ai/v1/realtime?model=grok-voice-latest` with an xAI API
+key (OpenAI-Realtime-compatible transport).
 
 Both construct the canonical toolkit once with `createVoiceToolkit`; provider
 transport, audio/history behavior, and conversion between provider function

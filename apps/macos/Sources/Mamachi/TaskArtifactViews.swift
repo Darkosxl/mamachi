@@ -113,6 +113,62 @@ struct CodingStatusChip: View {
     }
 }
 
+/// One live lane in the overlay mission strip — status plus glanceable evidence.
+struct LaneStatusChip: View {
+    let task: TaskViewState
+
+    private var color: Color { Theme.statusColor(task.state) }
+
+    private var verb: String {
+        if task.lane == "scout" { return "Scout" }
+        if task.state == "awaiting_user" { return "Needs you" }
+        return "Coding"
+    }
+
+    private var evidenceBits: [String] {
+        var bits: [String] = []
+        let files = task.changedFiles.count
+        if files > 0 { bits.append("\(files) file\(files == 1 ? "" : "s")") }
+        switch task.verificationState {
+        case "passed": bits.append("verified")
+        case "failed": bits.append("verify failed")
+        case "running", "pending": bits.append("verifying")
+        default: break
+        }
+        if bits.isEmpty, let activity = task.recentActivity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activity.isEmpty {
+            bits.append(String(activity.prefix(28)))
+        }
+        return bits
+    }
+
+    private var label: String {
+        let suffix = evidenceBits.isEmpty ? verb : "\(verb) · \(evidenceBits.joined(separator: " · "))"
+        return "\(task.laneName) · \(suffix)"
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 5, height: 5)
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .background(Color.primary.opacity(0.05), in: Capsule())
+        .overlay {
+            Capsule().strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
+        }
+        .accessibilityLabel(label)
+        .help(task.changedFiles.isEmpty
+              ? label
+              : task.changedFiles.prefix(6).map(\.path).joined(separator: "\n"))
+    }
+}
+
 /// Removable attachment chip for a captured context item.
 struct ContextChip: View {
     let context: CapturedContextViewState

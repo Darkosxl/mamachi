@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 
-export const STORAGE_SCHEMA_VERSION = 2;
+export const STORAGE_SCHEMA_VERSION = 3;
 
 interface Migration {
   version: number;
@@ -233,6 +233,20 @@ const migrations: readonly Migration[] = [
       CREATE INDEX IF NOT EXISTS questions_run_state ON questions(run_id, state, asked_at DESC);
       CREATE INDEX IF NOT EXISTS memories_project_updated ON memories(project_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS memories_task_updated ON memories(task_id, updated_at DESC);
+    `,
+  },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE IF NOT EXISTS workspace_registry (
+        path TEXT PRIMARY KEY,
+        label TEXT,
+        added_at TEXT NOT NULL,
+        last_focused_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS workspace_registry_focused
+        ON workspace_registry(last_focused_at DESC);
     `,
   },
 ];

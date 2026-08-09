@@ -24,6 +24,7 @@ import {
   type EditorDocumentState,
   type WorkspaceConflict,
 } from "./workspace-guard.ts";
+import { looksLikeRateLimit } from "./task-lanes.ts";
 
 function configuredThinkingLevel(
   level: RuntimeSettings["thinkingLevel"],
@@ -83,6 +84,7 @@ export class OmpRunner {
   readonly #pendingEvidence = new Set<Promise<void>>();
   readonly #evidenceErrors: string[] = [];
   readonly #pendingQuestionAnswers = new Map<string, string>();
+  readonly #rateLimitRetried = new Set<string>();
   #structuredSummary: string | null = null;
   readonly #workspaceGuard: WorkspaceGuard;
 
@@ -498,6 +500,20 @@ export class OmpRunner {
     } catch (error) {
       if (generation !== this.#generation) return;
       const message = error instanceof Error ? error.message : String(error);
+      if (looksLikeRateLimit(message) && !this.#rateLimitRetried.has(taskId)) {
+        this.#rateLimitRetried.add(taskId);
+        this.#options.emit("coder.rate_limited", {
+          taskId,
+          backend: "omp",
+          attempt: 1,
+          retryInMs: 2_000,
+        });
+        await Bun.sleep(2_000);
+        if (generation === this.#generation && this.#options.getTask(taskId)?.state === "running") {
+          await this.#startTask(taskId, true);
+          return;
+        }
+      }
       this.#options.emit("coder.error", { taskId, error: message });
       await this.#options.onFail(taskId, message);
       await this.#disposeSession();

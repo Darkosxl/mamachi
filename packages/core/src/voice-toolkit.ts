@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type { CapturedContext, ContextKind } from "./artifact-store.ts";
 import {
   computerActions,
@@ -16,6 +17,12 @@ import type {
   VoiceToolkit,
   VoiceToolkitFactory,
 } from "./voice-bridge.ts";
+
+function laneName(repositoryId: string | null, objective: string | null): string {
+  const repo = repositoryId ? basename(repositoryId) : "task";
+  const hint = objective?.trim().split(/\s+/).slice(0, 4).join(" ");
+  return hint ? `${repo}: ${hint}` : repo;
+}
 
 /// Vision parity with the realtime bridge: screenshots reach the model only
 /// through `look_at_screen` (which attaches pixels as an image input), never
@@ -93,10 +100,16 @@ The local controller and tool results are authoritative for workspace, task, que
 Brainstorming, hypotheticals, examples, and side discussion are non-operative. A concrete coding request belongs to the coding agent: call submit_task when the objective, at least one observable acceptance criterion, and constraints are clear. For a broad request, summarize it and obtain confirmation first. Ask one question at a time.
 
 # Active work
-Coding continues after submit_task returns. Stay available for unrelated conversation. For status, use get_task_status. Do not narrate routine tools. Surface blockers, consequential changes, requested status, and completion. Controller completion, failure, and input-needed events require an immediate brief update; never wait for the user to ask.
+Multiple coding agents may run at once — at most one mutating job and one read-only scout per registered repository. Scouts (inspect_workspace / research_web / codingProfileId "fast") run beside writers and cannot modify files. Coding continues after submit_task returns. Stay available for unrelated conversation. For status, use get_task_status (view "active" lists mutating and scout jobs with lane names; control_task accepts taskId or a name matching a repository basename / objective fragment). Do not narrate routine tools. Surface blockers, consequential changes, requested status, and completion. Controller completion, failure, and input-needed events require an immediate brief update; never wait for the user to ask.
+
+# Delivery
+submit_task requires delivery: working_tree (default edits only), commit (may stage/commit), or pull_request (commit path plus allow_open_pull_request). For the same change across repositories, reuse one linkGroupId so opened PRs cross-reference each other. Never upgrade delivery on your own. Opening a PR still needs open_pull_request after an explicit user ask and a visual approval.
+
+# Worktrees
+When the user asks to isolate work in a git worktree, call spin_worktree, then submit_task against the returned path. Call remove_worktree only on an explicit cleanup request.
 
 # Workspace inspection
-You cannot inspect the repository yourself. Any request whose answer depends on current workspace state—including latest commits, branches, files, code, dependencies, tests, diagnostics, or logs—MUST call inspect_workspace. Never answer these from memory and never ask the user to run a command for you.
+You cannot inspect the repository yourself. Any request whose answer depends on current workspace state—including latest commits, branches, files, code, dependencies, tests, diagnostics, or logs—MUST call inspect_workspace. Never answer these from memory and never ask the user to run a command for you. Inspection is a scout lane and may run while a mutating agent is coding.
 
 # Web research
 For current facts or web lookup, call research_web instead of answering from memory. Research runs through the coding agent and must return source URLs.
@@ -118,11 +131,14 @@ When the user says "mute", "go to sleep", "stop listening", or otherwise explici
 # Approvals
 When a permission card is pending, resolve it only after an explicit user decision. Call resolve_confirmation with the exact confirmation ID and never reuse an earlier approval.
 
+# Pull requests
+Only call open_pull_request after the user explicitly asks to open a PR for a completed task with delivery pull_request or allow_open_pull_request. Never invent authorization. The controller will still require a visual approval before gh runs.
+
 # Course correction
 A changed requirement must use propose_task_change. Summarize consequential changes before applying them. The tool pauses at a safe boundary, versions the accepted specification, and resumes it; never claim success before its result.
 
 # Control
-Use control_task only for an explicit pause, resume, or cancel request. A barge-in does not imply cancellation.
+Use control_task only for an explicit pause, resume, or cancel request. Prefer name when the user refers to a repository or objective ("pause auth", "cancel the scout"). A barge-in does not imply cancellation.
 
 # Style
 Default to one short spoken sentence of at most 20 words. Do not restate the request or narrate your reasoning. Ask one brief question only when required. Task status gives only outcome, current step, or blocker. Give additional detail only when the user explicitly asks. Never give progress percentages or time estimates. Mirror the user's language and preserve technical identifiers verbatim.
@@ -194,14 +210,25 @@ ${this.#host.getWorkspace()}
             constraints: { type: "array", items: { type: "string", minLength: 1 } },
             attachmentIds: { type: "array", items: { type: "string", minLength: 1 } },
             codingProfileId: { type: ["string", "null"] },
+            delivery: { type: "string", enum: ["working_tree", "commit", "pull_request"] },
+            linkGroupId: { type: ["string", "null"] },
           },
-          required: ["repositoryId", "objective", "acceptanceCriteria", "constraints", "attachmentIds", "codingProfileId"],
+          required: [
+            "repositoryId",
+            "objective",
+            "acceptanceCriteria",
+            "constraints",
+            "attachmentIds",
+            "codingProfileId",
+            "delivery",
+            "linkGroupId",
+          ],
         },
       },
       {
         type: "function",
         name: "get_task_status",
-        description: "Read one authoritative view of a task or the active task.",
+        description: "Read one authoritative view of a task, the focused active task, or all active tasks.",
         parameters: {
           type: "object",
           additionalProperties: false,
@@ -209,7 +236,16 @@ ${this.#host.getWorkspace()}
             taskId: { type: ["string", "null"] },
             view: {
               type: "string",
-              enum: ["brief", "current_step", "plan", "queue", "changes", "verification", "decisions"],
+              enum: [
+                "brief",
+                "current_step",
+                "plan",
+                "queue",
+                "changes",
+                "verification",
+                "decisions",
+                "active",
+              ],
             },
           },
           required: ["taskId", "view"],
@@ -282,10 +318,40 @@ ${this.#host.getWorkspace()}
           type: "object",
           additionalProperties: false,
           properties: {
-            taskId: { type: "string", minLength: 1 },
+            taskId: { type: ["string", "null"] },
+            name: { type: ["string", "null"] },
             action: { type: "string", enum: ["pause", "resume", "cancel"] },
           },
-          required: ["taskId", "action"],
+          required: ["taskId", "name", "action"],
+        },
+      },
+      {
+        type: "function",
+        name: "spin_worktree",
+        description: "Create a linked git worktree for isolated agent work and register it as a Mamachi workspace.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            repositoryId: { type: ["string", "null"] },
+            name: { type: "string", minLength: 1 },
+            branch: { type: ["string", "null"] },
+          },
+          required: ["repositoryId", "name", "branch"],
+        },
+      },
+      {
+        type: "function",
+        name: "remove_worktree",
+        description: "Remove a previously spun git worktree and unregister it from Mamachi.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            repositoryId: { type: ["string", "null"] },
+            worktreePath: { type: "string", minLength: 1 },
+          },
+          required: ["repositoryId", "worktreePath"],
         },
       },
       {
@@ -452,6 +518,25 @@ ${this.#host.getWorkspace()}
       },
       {
         type: "function",
+        name: "open_pull_request",
+        description:
+          "Request opening a GitHub pull request for a completed task that authorized allow_open_pull_request. Requires visual approval.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            taskId: { type: "string", minLength: 1 },
+            title: { type: "string", minLength: 1 },
+            body: { type: "string" },
+            baseBranch: { type: ["string", "null"] },
+            headBranch: { type: ["string", "null"] },
+            draft: { type: "boolean" },
+          },
+          required: ["taskId", "title", "body", "baseBranch", "headBranch", "draft"],
+        },
+      },
+      {
+        type: "function",
         name: "mute_mamachi",
         description: "Immediately and silently stop listening until the user resumes.",
         parameters: emptyParameters,
@@ -514,7 +599,16 @@ ${this.#host.getWorkspace()}
       case "submit_task": {
         assertOnlyKeys(
           input,
-          ["repositoryId", "objective", "acceptanceCriteria", "constraints", "attachmentIds", "codingProfileId"],
+          [
+            "repositoryId",
+            "objective",
+            "acceptanceCriteria",
+            "constraints",
+            "attachmentIds",
+            "codingProfileId",
+            "delivery",
+            "linkGroupId",
+          ],
           name,
         );
         const repositoryId = requireString(input["repositoryId"], "repositoryId");
@@ -523,12 +617,26 @@ ${this.#host.getWorkspace()}
         const constraints = requireStringArray(input["constraints"], "constraints", true);
         const attachmentIds = requireStringArray(input["attachmentIds"], "attachmentIds", true);
         const codingProfileId = requireNullableString(input["codingProfileId"], "codingProfileId");
+        const delivery = requireString(input["delivery"], "delivery");
+        if (!(delivery === "working_tree" || delivery === "commit" || delivery === "pull_request")) {
+          throw new Error("delivery must be working_tree, commit, or pull_request");
+        }
+        const linkGroupId = requireNullableString(input["linkGroupId"], "linkGroupId");
         const result = await this.#host.executeCommand({
           id: Bun.randomUUIDv7(),
           type: "task.submit",
           actor: "voice",
           expectedRevision: null,
-          payload: { repositoryId, objective, acceptanceCriteria, constraints, attachmentIds, codingProfileId },
+          payload: {
+            repositoryId,
+            objective,
+            acceptanceCriteria,
+            constraints,
+            attachmentIds,
+            codingProfileId,
+            delivery,
+            ...(linkGroupId ? { linkGroupId } : {}),
+          },
         });
         if (result.status === "accepted") {
           for (const id of attachmentIds) this.#pendingContext.delete(id);
@@ -541,8 +649,46 @@ ${this.#host.getWorkspace()}
       case "get_task_status": {
         assertOnlyKeys(input, ["taskId", "view"], name);
         const view = input["view"];
-        const views = new Set(["brief", "current_step", "plan", "queue", "changes", "verification", "decisions"]);
+        const views = new Set([
+          "brief",
+          "current_step",
+          "plan",
+          "queue",
+          "changes",
+          "verification",
+          "decisions",
+          "active",
+        ]);
         if (typeof view !== "string" || !views.has(view)) throw new Error("get_task_status view is invalid");
+        if (view === "active") {
+          const snapshot = this.#host.getSnapshot();
+          const mutatingIds = snapshot.activeTaskIds ?? (snapshot.activeTaskId ? [snapshot.activeTaskId] : []);
+          const scoutIds = snapshot.scoutTaskIds ?? [];
+          const describe = (taskId: string, lane: "mutate" | "scout") => {
+            const task = snapshot.tasks.find((candidate) => candidate.id === taskId);
+            const repositoryId = task?.repositoryId ?? null;
+            return {
+              taskId,
+              lane,
+              name: laneName(repositoryId, task?.spec.objective ?? null),
+              state: task?.state ?? null,
+              repositoryId,
+              objective: task?.spec.objective ?? null,
+              delivery: task?.spec.delivery ?? "working_tree",
+            };
+          };
+          const active = [
+            ...mutatingIds.map((taskId) => describe(taskId, "mutate")),
+            ...scoutIds.map((taskId) => describe(taskId, "scout")),
+          ];
+          return {
+            status: active.length === 0 ? "idle" : "active",
+            active,
+            mutating: mutatingIds,
+            scouts: scoutIds,
+            queue: snapshot.queue,
+          };
+        }
         const task = this.#resolveTask(input["taskId"]);
         if (!task) return { status: "idle", queue: this.#host.getSnapshot().queue };
         return this.#status(task, view);
@@ -646,8 +792,14 @@ ${this.#host.getWorkspace()}
         assertOnlyKeys(input, ["taskId", "change", "desiredOutcome", "addedConstraints"], name);
         return this.#proposeTaskChange(input);
       case "control_task": {
-        assertOnlyKeys(input, ["taskId", "action"], name);
-        const task = this.#resolveTask(requireString(input["taskId"], "taskId"));
+        assertOnlyKeys(input, ["taskId", "name", "action"], name);
+        const taskId = requireNullableString(input["taskId"], "taskId");
+        const laneNameHint = requireNullableString(input["name"], "name");
+        const task = taskId
+          ? this.#resolveTask(taskId)
+          : laneNameHint
+            ? this.#resolveTaskByName(laneNameHint)
+            : this.#resolveTask(null);
         if (!task) return { status: "rejected", code: "task_not_found", explanation: "No matching task exists" };
         const action = input["action"];
         if (!(action === "pause" || action === "resume" || action === "cancel")) {
@@ -666,6 +818,48 @@ ${this.#host.getWorkspace()}
                 ? { taskId: task.id, reason: "User cancelled by voice" }
                 : { taskId: task.id },
         });
+      }
+      case "spin_worktree": {
+        assertOnlyKeys(input, ["repositoryId", "name", "branch"], name);
+        const repositoryId = requireNullableString(input["repositoryId"], "repositoryId") ?? this.#host.getWorkspace();
+        const worktreeName = requireString(input["name"], "name");
+        const branch = requireNullableString(input["branch"], "branch");
+        const { spinWorktree } = await import("./worktree.ts");
+        const spun = spinWorktree(repositoryId, worktreeName, branch);
+        if (!spun.ok || !spun.path) {
+          return { status: "rejected", code: "worktree_failed", explanation: spun.error ?? "spin failed" };
+        }
+        if (!this.#host.registerWorkspace) {
+          return {
+            status: "rejected",
+            code: "workspace_register_unavailable",
+            explanation: "Workspace registration is unavailable",
+            path: spun.path,
+          };
+        }
+        const registered = this.#host.registerWorkspace(spun.path, worktreeName);
+        return { status: "accepted", path: registered, repositoryId: registered, name: worktreeName };
+      }
+      case "remove_worktree": {
+        assertOnlyKeys(input, ["repositoryId", "worktreePath"], name);
+        const repositoryId = requireNullableString(input["repositoryId"], "repositoryId") ?? this.#host.getWorkspace();
+        const worktreePath = requireString(input["worktreePath"], "worktreePath");
+        const { removeWorktree } = await import("./worktree.ts");
+        const removed = removeWorktree(repositoryId, worktreePath);
+        if (!removed.ok) {
+          return { status: "rejected", code: "worktree_failed", explanation: removed.error ?? "remove failed" };
+        }
+        try {
+          this.#host.unregisterWorkspace?.(worktreePath);
+        } catch (error) {
+          return {
+            status: "rejected",
+            code: "workspace_unregister_failed",
+            explanation: error instanceof Error ? error.message : String(error),
+            path: worktreePath,
+          };
+        }
+        return { status: "accepted", path: worktreePath };
       }
       case "manage_queue": {
         assertOnlyKeys(input, ["taskId", "operation", "anchorTaskId"], name);
@@ -763,6 +957,7 @@ ${this.#host.getWorkspace()}
             ],
             attachmentIds: [],
             codingProfileId: "fast",
+            delivery: "working_tree",
           },
         });
       }
@@ -804,6 +999,7 @@ ${this.#host.getWorkspace()}
             ],
             attachmentIds: [],
             codingProfileId: "fast",
+            delivery: "working_tree",
           },
         });
       }
@@ -934,6 +1130,35 @@ ${this.#host.getWorkspace()}
           };
         }
         return this.#runComputerControl(pending.request);
+      }
+      case "open_pull_request": {
+        assertOnlyKeys(input, ["taskId", "title", "body", "baseBranch", "headBranch", "draft"], name);
+        const taskId = requireString(input["taskId"], "taskId");
+        const title = requireString(input["title"], "title");
+        const body = typeof input["body"] === "string" ? input["body"] : "";
+        if (!(input["baseBranch"] === null || typeof input["baseBranch"] === "string")) {
+          throw new Error("baseBranch must be a string or null");
+        }
+        if (!(input["headBranch"] === null || typeof input["headBranch"] === "string")) {
+          throw new Error("headBranch must be a string or null");
+        }
+        if (typeof input["draft"] !== "boolean") throw new Error("draft must be a boolean");
+        const task = this.#host.getSnapshot().tasks.find((candidate) => candidate.id === taskId);
+        if (!task) throw new Error(`Task ${taskId} does not exist`);
+        return this.#host.executeCommand({
+          id: Bun.randomUUIDv7(),
+          type: "task.openPullRequest",
+          actor: "voice",
+          expectedRevision: task.revision,
+          payload: {
+            taskId,
+            title,
+            body,
+            baseBranch: input["baseBranch"],
+            headBranch: input["headBranch"],
+            draft: input["draft"],
+          },
+        });
       }
       case "mute_mamachi":
         assertOnlyKeys(input, [], name);
@@ -1123,8 +1348,45 @@ ${this.#host.getWorkspace()}
     const snapshot = this.#host.getSnapshot();
     if (typeof taskId === "string") return snapshot.tasks.find((task) => task.id === taskId);
     if (taskId !== null) throw new Error("taskId must be a task ID or null");
-    if (snapshot.activeTaskId) return snapshot.tasks.find((task) => task.id === snapshot.activeTaskId);
+    const focused = this.#host.getWorkspace();
+    const activeIds = [
+      ...(snapshot.activeTaskIds ?? (snapshot.activeTaskId ? [snapshot.activeTaskId] : [])),
+      ...(snapshot.scoutTaskIds ?? []),
+    ];
+    const focusedActive = activeIds
+      .map((id) => snapshot.tasks.find((task) => task.id === id))
+      .find((task) => task?.repositoryId === focused);
+    if (focusedActive) return focusedActive;
+    if (activeIds[0]) return snapshot.tasks.find((task) => task.id === activeIds[0]);
     return snapshot.tasks.at(-1);
+  }
+
+  #resolveTaskByName(name: string): TaskRecord | undefined {
+    const needle = name.trim().toLocaleLowerCase();
+    if (!needle) return undefined;
+    const snapshot = this.#host.getSnapshot();
+    const liveIds = new Set([
+      ...(snapshot.activeTaskIds ?? []),
+      ...(snapshot.scoutTaskIds ?? []),
+      ...snapshot.queue,
+    ]);
+    const candidates = snapshot.tasks.filter(
+      (task) => liveIds.has(task.id) || !["completed", "failed", "cancelled"].includes(task.state),
+    );
+    const scored = candidates
+      .map((task) => {
+        const repo = basename(task.repositoryId).toLocaleLowerCase();
+        const objective = task.spec.objective.toLocaleLowerCase();
+        const label = laneName(task.repositoryId, task.spec.objective).toLocaleLowerCase();
+        if (repo === needle || label === needle) return { task, score: 3 };
+        if (repo.includes(needle) || objective.includes(needle) || label.includes(needle)) {
+          return { task, score: 1 };
+        }
+        return null;
+      })
+      .filter((entry): entry is { task: TaskRecord; score: number } => entry !== null)
+      .sort((left, right) => right.score - left.score);
+    return scored[0]?.task;
   }
 
   #status(task: TaskRecord, view: string): unknown {

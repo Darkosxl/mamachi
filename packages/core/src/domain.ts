@@ -1,4 +1,5 @@
 import type { DomainEvent, TaskSpec } from "@mamachi/protocol";
+import { isScoutSpec } from "./task-lanes.ts";
 
 export type TaskState =
   | "queued"
@@ -55,6 +56,8 @@ export interface TaskRecord {
   codingSession?: CodingSessionRecord | null;
   pendingQuestion: string | null;
   specHistory: SpecHistoryEntry[];
+  /// Set from pullRequest.opened evidence (not model prose).
+  pullRequestUrl: string | null;
 }
 
 export interface RunRecord {
@@ -97,7 +100,10 @@ export interface ConfirmationRecord {
 
 export interface ControllerState {
   seq: number;
-  activeTaskId: string | null;
+  /// At most one active mutating task per repository path.
+  activeByRepository: Map<string, string>;
+  /// At most one concurrent read-only scout per repository path.
+  scoutByRepository: Map<string, string>;
   queue: string[];
   tasks: Map<string, TaskRecord>;
   runs: Map<string, RunRecord>;
@@ -107,7 +113,10 @@ export interface ControllerState {
 
 export interface ControllerSnapshot {
   seq: number;
+  /// Convenience: first mutating task id, or null when idle. Prefer `activeTaskIds`.
   activeTaskId: string | null;
+  activeTaskIds: string[];
+  scoutTaskIds: string[];
   queue: string[];
   tasks: TaskRecord[];
   runs: RunRecord[];
@@ -118,13 +127,38 @@ export interface ControllerSnapshot {
 export function createEmptyState(): ControllerState {
   return {
     seq: 0,
-    activeTaskId: null,
+    activeByRepository: new Map(),
+    scoutByRepository: new Map(),
     queue: [],
     tasks: new Map(),
     runs: new Map(),
     confirmations: new Map(),
     questions: new Map(),
   };
+}
+
+export function activeTaskIds(state: ControllerState): string[] {
+  return [...state.activeByRepository.values()];
+}
+
+export function scoutTaskIds(state: ControllerState): string[] {
+  return [...state.scoutByRepository.values()];
+}
+
+export function isActiveTask(state: ControllerState, task: Pick<TaskRecord, "id" | "repositoryId">): boolean {
+  return (
+    state.activeByRepository.get(task.repositoryId) === task.id ||
+    state.scoutByRepository.get(task.repositoryId) === task.id
+  );
+}
+
+function releaseLane(state: ControllerState, task: Pick<TaskRecord, "id" | "repositoryId">): void {
+  if (state.activeByRepository.get(task.repositoryId) === task.id) {
+    state.activeByRepository.delete(task.repositoryId);
+  }
+  if (state.scoutByRepository.get(task.repositoryId) === task.id) {
+    state.scoutByRepository.delete(task.repositoryId);
+  }
 }
 
 function requiredTask(state: ControllerState, taskId: string): TaskRecord {
@@ -185,6 +219,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
         terminalSummary: null,
         codingSession: null,
         pendingQuestion: null,
+        pullRequestUrl: null,
         specHistory: [
           {
             revision: event.payload.revision,
@@ -210,8 +245,21 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       const taskId = requireTaskId(event);
       const task = requiredTask(state, taskId);
       const runId = event.payload.runId;
-      if (state.activeTaskId && state.activeTaskId !== taskId) {
-        throw new Error(`Cannot start ${taskId}; ${state.activeTaskId} owns the active slot`);
+      const scout = isScoutSpec(task.spec);
+      if (scout) {
+        const scoutOwner = state.scoutByRepository.get(task.repositoryId);
+        if (scoutOwner && scoutOwner !== taskId) {
+          throw new Error(
+            `Cannot start scout ${taskId}; ${scoutOwner} owns the scout slot for ${task.repositoryId}`,
+          );
+        }
+      } else {
+        const slotOwner = state.activeByRepository.get(task.repositoryId);
+        if (slotOwner && slotOwner !== taskId) {
+          throw new Error(
+            `Cannot start ${taskId}; ${slotOwner} owns the active slot for ${task.repositoryId}`,
+          );
+        }
       }
       if (state.runs.has(runId)) throw new Error(`Run ${runId} already exists`);
       removeFromQueue(state, taskId);
@@ -228,7 +276,8 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
         startedAt: event.at,
         endedAt: null,
       });
-      state.activeTaskId = taskId;
+      if (scout) state.scoutByRepository.set(task.repositoryId, taskId);
+      else state.activeByRepository.set(task.repositoryId, taskId);
       break;
     }
     case "task.pauseRequested": {
@@ -350,7 +399,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       task.terminalSummary = event.payload.summary;
       task.pendingQuestion = null;
       removeFromQueue(state, taskId);
-      if (state.activeTaskId === taskId) state.activeTaskId = null;
+      releaseLane(state, task);
       break;
     }
     case "task.failed": {
@@ -365,7 +414,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       task.terminalSummary = event.payload.error;
       task.pendingQuestion = null;
       removeFromQueue(state, taskId);
-      if (state.activeTaskId === taskId) state.activeTaskId = null;
+      releaseLane(state, task);
       break;
     }
     case "task.cancelled": {
@@ -382,7 +431,7 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       task.terminalSummary = event.payload.reason;
       task.pendingQuestion = null;
       removeFromQueue(state, taskId);
-      if (state.activeTaskId === taskId) state.activeTaskId = null;
+      releaseLane(state, task);
       break;
     }
     case "run.interrupted": {
@@ -453,6 +502,15 @@ export function applyEvent(state: ControllerState, event: DomainEvent): void {
       state.queue = [...event.payload.taskIds];
       break;
     }
+    case "pullRequest.requested":
+    case "pullRequest.failed":
+      break;
+    case "pullRequest.opened": {
+      const task = requiredTask(state, requireTaskId(event));
+      task.pullRequestUrl = event.payload.url;
+      task.updatedAt = event.at;
+      break;
+    }
   }
 
   state.seq = event.seq;
@@ -466,9 +524,13 @@ export function replayEvents(events: readonly DomainEvent[]): ControllerState {
 }
 
 export function snapshotState(state: ControllerState): ControllerSnapshot {
+  const ids = activeTaskIds(state);
+  const scouts = scoutTaskIds(state);
   return {
     seq: state.seq,
-    activeTaskId: state.activeTaskId,
+    activeTaskId: ids[0] ?? null,
+    activeTaskIds: ids,
+    scoutTaskIds: scouts,
     queue: [...state.queue],
     tasks: [...state.tasks.values()].map((task) => structuredClone(task)),
     runs: [...state.runs.values()].map((run) => structuredClone(run)),
@@ -487,14 +549,31 @@ export function assertStateInvariants(state: ControllerState): void {
     if (task.state !== "queued") throw new Error(`Queue contains non-queued task ${taskId}`);
   }
 
-  if (state.activeTaskId) {
-    const task = state.tasks.get(state.activeTaskId);
-    if (!task) throw new Error(`Active slot references missing task ${state.activeTaskId}`);
-    if (!(["running", "pause_requested", "paused", "awaiting_user"] as TaskState[]).includes(task.state)) {
-      throw new Error(`Active task ${task.id} has invalid state ${task.state}`);
+  const seenTaskIds = new Set<string>();
+  const assertLane = (
+    map: Map<string, string>,
+    label: string,
+    scout: boolean,
+  ) => {
+    for (const [repositoryId, taskId] of map) {
+      const task = state.tasks.get(taskId);
+      if (!task) throw new Error(`${label} references missing task ${taskId}`);
+      if (task.repositoryId !== repositoryId) {
+        throw new Error(`${label} for ${repositoryId} points at task pinned to ${task.repositoryId}`);
+      }
+      if (isScoutSpec(task.spec) !== scout) {
+        throw new Error(`Task ${taskId} is on the wrong ${label}`);
+      }
+      if (seenTaskIds.has(taskId)) throw new Error(`Task ${taskId} owns multiple repository slots`);
+      seenTaskIds.add(taskId);
+      if (!(["running", "pause_requested", "paused", "awaiting_user"] as TaskState[]).includes(task.state)) {
+        throw new Error(`${label} task ${task.id} has invalid state ${task.state}`);
+      }
+      if (queued.has(task.id)) throw new Error(`${label} task ${task.id} is also queued`);
     }
-    if (queued.has(task.id)) throw new Error(`Active task ${task.id} is also queued`);
-  }
+  };
+  assertLane(state.activeByRepository, "Active slot", false);
+  assertLane(state.scoutByRepository, "Scout slot", true);
 
   for (const task of state.tasks.values()) {
     if (task.activeRunId) {
