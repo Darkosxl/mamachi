@@ -337,6 +337,36 @@ ${this.#host.getWorkspace()}
       },
       {
         type: "function",
+        name: "steer_coder",
+        description:
+          "Give the running coding agent a low-risk clarification that stays inside the accepted specification — a preference or a detail it does not need to stop for. Use propose_task_change instead when the request changes what counts as done.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            taskId: { type: "string", minLength: 1 },
+            clarification: { type: "string", minLength: 1 },
+          },
+          required: ["taskId", "clarification"],
+        },
+      },
+      {
+        type: "function",
+        name: "follow_up_coder",
+        description:
+          "Add non-urgent extra work to the task the agent is already running, inside the accepted specification. The agent completes it before finishing.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            taskId: { type: "string", minLength: 1 },
+            addition: { type: "string", minLength: 1 },
+          },
+          required: ["taskId", "addition"],
+        },
+      },
+      {
+        type: "function",
         name: "propose_task_change",
         description: "Conservatively pause, version, and resume a changed accepted task specification.",
         parameters: {
@@ -921,6 +951,25 @@ ${this.#host.getWorkspace()}
           return { status: "rejected", code: "task_not_found", explanation: "No matching task exists" };
         }
         if (!this.#host.askCoder || !(await this.#host.askCoder(taskId, question))) {
+          return {
+            status: "rejected",
+            code: "coder_unavailable",
+            explanation: "The live coding agent is unavailable for this task",
+          };
+        }
+        return { status: "accepted", eventId: Bun.randomUUIDv7(), taskId };
+      }
+      case "steer_coder":
+      case "follow_up_coder": {
+        const field = name === "steer_coder" ? "clarification" : "addition";
+        assertOnlyKeys(input, ["taskId", field], name);
+        const taskId = requireString(input["taskId"], "taskId");
+        const text = requireString(input[field], field);
+        if (!this.#host.getSnapshot().tasks.some((task) => task.id === taskId)) {
+          return { status: "rejected", code: "task_not_found", explanation: "No matching task exists" };
+        }
+        const deliver = name === "steer_coder" ? this.#host.steerCoder : this.#host.followUpCoder;
+        if (!deliver || !(await deliver(taskId, text))) {
           return {
             status: "rejected",
             code: "coder_unavailable",

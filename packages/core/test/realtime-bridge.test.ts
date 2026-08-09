@@ -145,6 +145,8 @@ describe("RealtimeBridge", () => {
       "get_task_artifact",
       "answer_task_question",
       "ask_coder",
+      "steer_coder",
+      "follow_up_coder",
       "propose_task_change",
       "control_task",
       "manage_queue",
