@@ -25,7 +25,7 @@ work all remain available while coding runs.
 Reproduce with:
 
 ```bash
-bun run check                                      # 134 Bun + 48 Swift pass; no drift
+bun run check                                      # 144 Bun + 48 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
