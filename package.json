@@ -12,6 +12,7 @@
     "demo": "bun packages/core/src/demo.ts",
     "daemon": "bun packages/core/src/daemon.ts",
     "client": "bun packages/core/src/cli-client.ts",
+    "live:check": "bun scripts/live-provider-check.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "protocol:check": "bun run --cwd packages/protocol bindings:check",
     "version:check": "bun scripts/check-version.ts",

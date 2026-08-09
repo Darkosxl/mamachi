@@ -84,6 +84,11 @@ const initialRuntimeSettings: RuntimeSettings = {
   ...defaultRuntimeSettings,
   codingBackend: initialCodingBackend,
   primaryModel: process.env["MAMACHI_CODING_MODEL"] ?? defaultRuntimeSettings.primaryModel,
+  // Fast routing serves research, lookups and every read-only task. Its default
+  // model authenticates through a Codex subscription, so a deployment holding only
+  // an API key needs to point it somewhere that key can reach — otherwise coding
+  // works and every lookup fails.
+  fastModel: process.env["MAMACHI_FAST_MODEL"] ?? defaultRuntimeSettings.fastModel,
 };
 let runtimeSettings = initialRuntimeSettings;
 const computerController = new MacComputerController({

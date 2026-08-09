@@ -37,9 +37,12 @@ and migrations, encryption, policy, the evidence gate, the fact projector, the
 observer, the workspace guard, both coding-backend runners, both voice engines,
 computer control, the IPC server, and the VS Code client.
 
-Provider-facing behavior (real Realtime turns, real Scribe/Flash cascade turns,
-real backend logins, microphone and wake-gesture handling on physical hardware)
-is exercised manually and is **not** covered by automated tests.
+Provider-facing behavior is exercised manually and is **not** covered by the
+deterministic suites above. What has actually been run against real providers —
+including a live Realtime session that validates the whole tool surface
+server-side, and a real coding run through the OMP backend — is recorded in
+[live-provider-tests.md](./live-provider-tests.md), along with what remains
+unverified (audio, Grok's live endpoint, the Codex and Claude CLIs, Windows).
 
 ---
 
