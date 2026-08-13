@@ -203,3 +203,96 @@ describe("controlMacComputer", () => {
     ).toThrow("does not accept surprise");
   });
 });
+
+test("a targeted UI action bounds its accessibility scan", async () => {
+  const calls: string[][] = [];
+  const run = async (argv: readonly string[]): Promise<ProcessResult> => {
+    calls.push([...argv]);
+    return { exitCode: 0, stdout: "AXButton: New Note", stderr: "", timedOut: false };
+  };
+
+  const result = await controlMacComputer(
+    { action: "click_ui_element", application: "Notes", label: "New Note" },
+    { capabilities: ["keyboard"], platform: "darwin", run },
+  );
+  expect(result.status).toBe("ok");
+
+  const script = calls[0]?.[2] ?? "";
+  // `entire contents` of a real window is thousands of nodes at six Apple
+  // Events reads each. Unbounded, the script outlives its timeout and the
+  // action reports "timed out" instead of "not found".
+  expect(script).toContain("entire contents of front window");
+  expect(script).toContain("set scannedCount to 0");
+  expect(script).toContain("exit repeat");
+  // Hitting the bound must be distinguishable from a genuine miss, so the
+  // caller knows to narrow the search rather than assume the element is gone.
+  expect(script).toContain("narrow the search with an application or role");
+
+  // The read-only inspector was already bounded; the two must not drift.
+  await controlMacComputer(
+    { action: "inspect_ui", application: "Notes" },
+    { capabilities: ["screen_observation"], platform: "darwin", run },
+  );
+  expect(calls[1]?.[2] ?? "").toContain("exit repeat");
+});
+
+test("keyboard actions reach the application the caller named", async () => {
+  const scripts: string[] = [];
+  const run = async (argv: readonly string[]): Promise<ProcessResult> => {
+    scripts.push(argv[2] ?? "");
+    return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+  };
+
+  const targeted = await controlMacComputer(
+    { action: "keyboard_shortcut", application: "Notes", keys: ["command", "n"] },
+    { capabilities: ["keyboard"], platform: "darwin", run },
+  );
+  // Without focusing the target first, the keystroke lands on whatever is
+  // frontmost — usually Mamachi's own overlay — and still exits 0, so the
+  // action reports success while nothing happened in the target application.
+  expect(scripts[0]).toContain('application process "Notes"');
+  expect(scripts[0]).toContain("set frontmost of targetProcess to true");
+  expect(scripts[0]).toContain("keystroke");
+  // The result must name the application, not a generic "keyboard", so a
+  // caller can tell where the keystroke went.
+  expect(targeted).toMatchObject({ status: "ok", target: "Notes" });
+
+  await controlMacComputer(
+    { action: "type_text", application: "Notes", text: "exposure" },
+    { capabilities: ["keyboard"], platform: "darwin", run },
+  );
+  expect(scripts[1]).toContain("set frontmost of targetProcess to true");
+
+  // No application named means "the current window" — a legitimate request
+  // that must not be redirected anywhere.
+  await controlMacComputer(
+    { action: "key_press", key: "escape" },
+    { capabilities: ["keyboard"], platform: "darwin", run },
+  );
+  expect(scripts[2]).not.toContain("set frontmost of targetProcess to true");
+  expect(scripts[2]).toContain("System Events");
+});
+
+test("a targeted UI action falls back to a partial label match", async () => {
+  const scripts: string[] = [];
+  const run = async (argv: readonly string[]): Promise<ProcessResult> => {
+    scripts.push(argv[2] ?? "");
+    return { exitCode: 0, stdout: "AXButton (partial match): New Note", stderr: "", timedOut: false };
+  };
+
+  await controlMacComputer(
+    { action: "click_ui_element", application: "Notes", label: "New Note" },
+    { capabilities: ["keyboard"], platform: "darwin", run },
+  );
+  const script = scripts[0] ?? "";
+  // An exact label is a guess about someone else's interface, and it is wrong
+  // the moment the system runs in another language — macOS in Turkish labels
+  // the same control "Yeni Not". Exact still wins when it exists.
+  expect(script).toContain("set fallbackCandidate to missing value");
+  expect(script).toContain('candidateName contains "New Note"');
+  expect(script).toContain("if fallbackCandidate is not missing value then");
+  const exactIndex = script.indexOf('candidateName is "New Note"');
+  const partialIndex = script.indexOf('candidateName contains "New Note"');
+  expect(exactIndex).toBeGreaterThan(-1);
+  expect(exactIndex).toBeLessThan(partialIndex);
+});

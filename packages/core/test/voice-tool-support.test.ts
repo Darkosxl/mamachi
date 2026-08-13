@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { EditorContextRequestBroker } from "../src/editor-context-request.ts";
 import { MemoryStore } from "../src/memory-store.ts";
 import { VoiceBriefStore, type VoiceBrief } from "../src/voice-brief-store.ts";
+import { maxVoiceToolChainRounds, repositoryLabelForTask } from "../src/voice-bridge.ts";
+import type { ControllerSnapshot } from "../src/domain.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -103,5 +105,71 @@ describe("EditorContextRequestBroker", () => {
     await expect(broker.request(["diagnostics"], ["client-a"], () => {})).rejects.toThrow(
       "Timed out waiting for VS Code editor context",
     );
+  });
+});
+
+describe("brief attribution", () => {
+  function snapshotWith(taskId: string, repositoryId: string): ControllerSnapshot {
+    return {
+      seq: 1,
+      activeTaskId: taskId,
+      activeTasks: [{ laneId: repositoryId, taskId }],
+      queue: [],
+      tasks: [{
+        id: taskId,
+        repositoryId,
+        laneId: repositoryId,
+        state: "completed",
+        spec: {
+          repositoryId,
+          objective: "Bump the logging dependency",
+          acceptanceCriteria: ["Tests pass"],
+          constraints: [],
+          attachmentIds: [],
+          codingProfileId: null,
+        },
+        revision: 1,
+        activeRunId: null,
+        runIds: [],
+        evidenceIds: [],
+        createdAt: "2026-08-09T00:00:00.000Z",
+        updatedAt: "2026-08-09T00:00:00.000Z",
+        terminalSummary: null,
+        workspaceConflict: null,
+        pendingQuestion: null,
+        specHistory: [{ revision: 1, objective: "Bump", revisedAt: "2026-08-09T00:00:00.000Z" }],
+      }],
+      runs: [],
+      confirmations: [],
+      questions: [],
+    };
+  }
+
+  test("a task is attributed to its repository only when more than one is registered", () => {
+    const snapshot = snapshotWith("task-1", "/Users/me/api");
+
+    // One repository: naming it in every sentence would be noise.
+    expect(repositoryLabelForTask(snapshot, "task-1", ["/Users/me/api"])).toBeNull();
+    // Several: the short name is what a spoken brief can actually use.
+    expect(repositoryLabelForTask(snapshot, "task-1", ["/Users/me/api", "/Users/me/web"])).toBe("api");
+    // An unknown task is never attributed to a guess.
+    expect(repositoryLabelForTask(snapshot, "task-missing", ["/Users/me/api", "/Users/me/web"])).toBeNull();
+  });
+});
+
+describe("tool chain limit parity", () => {
+  test("both engines read the same runaway brake", async () => {
+    const realtime = await Bun.file("packages/core/src/realtime-bridge.ts").text();
+    const cascade = await Bun.file("packages/core/src/cascade-bridge.ts").text();
+
+    // The realtime bridge capped at 4 while the cascade allowed 24, so the
+    // same request died mid-way on one engine and finished on the other.
+    // Interactive UI work legitimately needs inspect → act → inspect again.
+    expect(maxVoiceToolChainRounds).toBe(24);
+    for (const source of [realtime, cascade]) {
+      expect(source).toContain("maxVoiceToolChainRounds");
+      // A hard-coded round cap anywhere means the two can drift apart again.
+      expect(source).not.toMatch(/>=\s*(4|24)\b\s*\)/);
+    }
   });
 });
