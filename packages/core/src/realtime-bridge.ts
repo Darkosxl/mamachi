@@ -446,7 +446,7 @@ export class RealtimeBridge implements VoiceBridge {
                 : "Mamachi controller state update. Treat this as authoritative; do not reply unless the user asks or a separate response is requested.",
               JSON.stringify({
                 workspace: this.#options.getWorkspace(),
-                activeTaskId: snapshot.activeTaskId,
+                activeTaskIds: snapshot.activeTaskIds,
                 queue: snapshot.queue,
                 events: events.map((event) => ({
                   type: event.type,

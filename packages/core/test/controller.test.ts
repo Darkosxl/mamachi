@@ -18,16 +18,28 @@ function submit(
   controller: TaskController,
   id = Bun.randomUUIDv7(),
   codingProfileId = spec.codingProfileId,
+  repositoryId = spec.repositoryId,
 ): string {
   const result = controller.handle({
     id,
     type: "task.submit",
     actor: "voice",
     expectedRevision: null,
-    payload: { ...spec, codingProfileId },
+    payload: { ...spec, repositoryId, codingProfileId },
   });
   if (result.status !== "accepted" || !result.taskId) throw new Error("Task submission failed");
   return result.taskId;
+}
+
+function acceptEvidence() {
+  return {
+    validateEvidence: () => ({
+      valid: true,
+      implementationComplete: true,
+      verificationComplete: true,
+      explanation: "test evidence accepted",
+    }),
+  };
 }
 
 describe("TaskController", () => {
@@ -46,7 +58,7 @@ describe("TaskController", () => {
       const secondTaskId = submit(controller);
 
       let snapshot = controller.snapshot();
-      expect(snapshot.activeTaskId).toBe(firstTaskId);
+      expect(snapshot.activeTaskIds).toEqual([firstTaskId]);
       expect(snapshot.queue).toEqual([secondTaskId]);
 
       const completion = controller.completeTask(
@@ -58,7 +70,7 @@ describe("TaskController", () => {
       expect(completion.status).toBe("accepted");
 
       snapshot = controller.snapshot();
-      expect(snapshot.activeTaskId).toBe(secondTaskId);
+      expect(snapshot.activeTaskIds).toEqual([secondTaskId]);
       expect(snapshot.queue).toEqual([]);
       expect(snapshot.tasks.find((task) => task.id === firstTaskId)?.state).toBe("completed");
       expect(snapshot.tasks.find((task) => task.id === secondTaskId)?.state).toBe("running");
@@ -71,6 +83,89 @@ describe("TaskController", () => {
     }
   });
 
+  test("runs one agent per repository concurrently and queues only within a lane", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, acceptEvidence());
+      const alpha = submit(controller, Bun.randomUUIDv7(), spec.codingProfileId, "repo_alpha");
+      const beta = submit(controller, Bun.randomUUIDv7(), spec.codingProfileId, "repo_beta");
+      const alphaQueued = submit(controller, Bun.randomUUIDv7(), spec.codingProfileId, "repo_alpha");
+
+      let snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds).toEqual([alpha, beta]);
+      expect(snapshot.queue).toEqual([alphaQueued]);
+      expect(snapshot.tasks.find((task) => task.id === beta)?.state).toBe("running");
+
+      // Finishing one lane hands that repository to its own queued task and
+      // leaves the other repository's agent untouched.
+      expect(
+        controller.completeTask(Bun.randomUUIDv7(), alpha, "verified", [Bun.randomUUIDv7()]).status,
+      ).toBe("accepted");
+      snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds).toEqual([alphaQueued, beta]);
+      expect(snapshot.queue).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("keeps a paused agent's lane and starts no other task in that repository", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, acceptEvidence());
+      const alpha = submit(controller, Bun.randomUUIDv7(), spec.codingProfileId, "repo_alpha");
+      const queued = submit(controller, Bun.randomUUIDv7(), spec.codingProfileId, "repo_alpha");
+
+      expect(
+        controller.handle({
+          id: Bun.randomUUIDv7(),
+          type: "task.requestPause",
+          actor: "voice",
+          expectedRevision: 1,
+          payload: { taskId: alpha, reason: "user asked" },
+        }).status,
+      ).toBe("accepted");
+      expect(controller.pauseAtSafeBoundary(Bun.randomUUIDv7(), alpha).status).toBe("accepted");
+
+      // A paused agent still holds uncommitted work in that working tree.
+      const snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds).toEqual([alpha]);
+      expect(snapshot.queue).toEqual([queued]);
+      expect(snapshot.tasks.find((task) => task.id === queued)?.state).toBe("queued");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("recovers every interrupted lane after a restart without resuming any", () => {
+    const directory = mkdtempSync(join(tmpdir(), "mamachi-lanes-"));
+    const databasePath = join(directory, "state.sqlite");
+    const store = new EventStore(databasePath);
+    try {
+      const controller = new TaskController(store, acceptEvidence());
+      const alpha = submit(controller, Bun.randomUUIDv7(), spec.codingProfileId, "repo_alpha");
+      const beta = submit(controller, Bun.randomUUIDv7(), spec.codingProfileId, "repo_beta");
+      store.close();
+
+      const restarted = new EventStore(databasePath);
+      try {
+        const recovered = new TaskController(restarted, acceptEvidence());
+        expect(recovered.recoverAfterRestart(Bun.randomUUIDv7()).status).toBe("accepted");
+        const snapshot = recovered.snapshot();
+        expect(snapshot.activeTaskIds).toEqual([alpha, beta]);
+        for (const taskId of [alpha, beta]) {
+          expect(snapshot.tasks.find((task) => task.id === taskId)?.state).toBe("paused");
+        }
+        const second = recovered.recoverAfterRestart(Bun.randomUUIDv7());
+        expect(second.status === "rejected" && second.code).toBe("nothing_to_recover");
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("prioritizes substantive coding work ahead of queued fast research", () => {
     const store = new EventStore();
     try {
@@ -80,7 +175,7 @@ describe("TaskController", () => {
       const secondResearchId = submit(controller, Bun.randomUUIDv7(), "fast");
       const codingTaskId = submit(controller);
 
-      expect(controller.snapshot().activeTaskId).toBe(activeTaskId);
+      expect(controller.snapshot().activeTaskIds).toEqual([activeTaskId]);
       expect(controller.snapshot().queue).toEqual([
         codingTaskId,
         firstResearchId,
@@ -135,7 +230,7 @@ describe("TaskController", () => {
       const paused = controller.pauseAtSafeBoundary(Bun.randomUUIDv7(), taskId);
       expect(paused.status).toBe("accepted");
       let snapshot = controller.snapshot();
-      expect(snapshot.activeTaskId).toBe(taskId);
+      expect(snapshot.activeTaskIds).toEqual([taskId]);
       expect(snapshot.tasks[0]?.state).toBe("paused");
       expect(snapshot.runs[0]?.state).toBe("paused");
 
@@ -245,7 +340,7 @@ describe("TaskController", () => {
       const recovery = recoveryController.recoverAfterRestart(Bun.randomUUIDv7());
       expect(recovery.status).toBe("accepted");
       let snapshot = recoveryController.snapshot();
-      expect(snapshot.activeTaskId).toBe(taskId);
+      expect(snapshot.activeTaskIds).toEqual([taskId]);
       expect(snapshot.tasks[0]?.state).toBe("paused");
       expect(snapshot.runs[0]?.state).toBe("interrupted");
       expect(snapshot.tasks[0]?.codingSession).toMatchObject({
@@ -298,7 +393,7 @@ describe("TaskController", () => {
       });
 
       expect(moved.status).toBe("accepted");
-      expect(controller.snapshot().activeTaskId).toBe(activeTaskId);
+      expect(controller.snapshot().activeTaskIds).toEqual([activeTaskId]);
       expect(controller.snapshot().queue).toEqual([thirdTaskId, secondTaskId]);
     } finally {
       store.close();
@@ -319,7 +414,7 @@ describe("TaskController", () => {
       );
       expect(awaiting.status).toBe("accepted");
       let snapshot = controller.snapshot();
-      expect(snapshot.activeTaskId).toBe(taskId);
+      expect(snapshot.activeTaskIds).toEqual([taskId]);
       expect(snapshot.tasks[0]).toMatchObject({
         state: "awaiting_user",
         pendingQuestion: "Which deployment target should I use?",

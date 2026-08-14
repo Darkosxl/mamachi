@@ -70,6 +70,10 @@ validation error, not a warning. `protocol.test.ts` pins the important negative
 cases — notably that `workspace.conflictDetected` rejects a `content` field,
 because **source text must never enter an event payload**.
 
+`TaskSpec.delivery ∈ {working_tree, commit, pull_request}` says how finished
+work leaves the agent. It is **optional**: specs persisted before it existed
+must still replay, and an absent value means `working_tree`.
+
 ### 3.2 The command set
 
 `task.submit`, `task.requestPause`, `task.revise`, `task.resume`,
@@ -208,8 +212,9 @@ passes `artifact.id` as the signal id, so an artifact can never double-record.
 `assertStateInvariants` after **every** event:
 
 - no duplicate queue ids; every queued id exists and is `queued`
-- `activeTaskId`, if set, names a task in `running | pause_requested | paused |
-  awaiting_user` and not simultaneously queued
+- every `lanes` entry names a task in `running | pause_requested | paused |
+  awaiting_user`, targeting that exact repository, and not simultaneously queued
+- one task never holds two lanes, and a task with an `activeRunId` owns its lane
 - `activeRunId` resolves to a run of that task in `running` or `interrupted`
 - at most one `open` question per task, and an open question implies
   `awaiting_user`
@@ -224,15 +229,25 @@ States: `queued | running | pause_requested | paused | awaiting_user |
 completed | failed | cancelled`. A **run** is one execution segment under one
 task-spec revision; every resume, answer, and approval mints a fresh `runId`.
 
-**One mutating job, globally.** Three mechanisms enforce it: `activeTaskId` is a
-single slot; `#submit` only emits `task.started` when the slot is free; and
-handoff is atomic — `#finishTask` and `#cancel` emit the next task's
-`task.started` *in the same transaction* as the terminal event. No scheduler
-tick, no race window.
+**One mutating agent per repository, many repositories at once.**
+`ControllerState.lanes` maps `repositoryId → taskId`. A repository's working
+tree is owned by one task from `task.started` until that task is terminal;
+pausing does **not** release the lane, because a paused agent still holds
+uncommitted work in that tree. Three mechanisms enforce it: `applyEvent`
+refuses a `task.started`/`task.resumed` whose lane is held by another task;
+`#submit` only emits `task.started` when `laneOwner(repositoryId)` is free; and
+handoff is atomic — `#finishTask` and `#cancel` emit the next queued task
+*for that repository* in the same transaction as the terminal event. No
+scheduler tick, no race window.
+
+Same-repository parallelism is deliberately absent: two agents in one working
+tree would race on the same files, and `WorkspaceGuard` fingerprints a tree, not
+a task. Isolating them would require a worktree per agent.
 
 **Queue priority.** A task with `spec.codingProfileId === "fast"` appends to the
 end. Anything else inserts before the first queued fast task, so substantive
-coding work jumps ahead of research and lookups.
+coding work jumps ahead of research and lookups. Queue order is global; when a
+lane frees, it takes the first queued task targeting that repository.
 
 **Pause is two-phase, never preemptive.** `task.requestPause` →
 `pause_requested`. The runner keeps going until a safe tool boundary, signals
@@ -247,10 +262,11 @@ confirmation at the current revision (`confirmation_pending`) exists. If a
 workspace conflict is open, resuming emits `workspace.conflictResolved` first —
 resuming *is* the reconciliation act, and it is recorded.
 
-**Recovery.** `recoverAfterRestart` emits, in one transaction: `run.interrupted`,
-then `coder.recoveryBoundary {unknownToolCall: true}` if a coding session was
-bound, then `task.paused {reason: "recovery requires explicit resume"}`. Nothing
-resumes implicitly and no in-flight tool call is ever replayed.
+**Recovery.** `recoverAfterRestart` emits, in one transaction and for **every**
+lane that was mid-run: `run.interrupted`, then `coder.recoveryBoundary
+{unknownToolCall: true}` if a coding session was bound, then `task.paused
+{reason: "recovery requires explicit resume"}`. Nothing resumes implicitly and
+no in-flight tool call is ever replayed.
 
 ### 4.6 Persistence
 
@@ -314,8 +330,9 @@ unconditionally, backfilling `backend: "omp"` into pre-multi-backend
   `timingSafeEqual`
 - anything else → 404
 
-Text frames are `{version:1, id, type, payload}` against a **15-type allowlist**:
-`state.get`, `workspace.select`, `workspace.focus`, `editor.state`,
+Text frames are `{version:1, id, type, payload}` against a **16-type allowlist**:
+`state.get`, `workspace.select`, `workspace.focus`, `workspace.remove`,
+`editor.state`,
 `context.capture`, `context.remove`, `command.execute`, `settings.update`,
 `voice.connect`, `voice.disconnect`, `voice.engagement`, `voice.interrupt`,
 `voice.text`, `voice.mode`, `editor.context.response`.
@@ -332,9 +349,20 @@ consistent. `state.get {afterSeq}` is the reconnect path; `reset: true` tells a
 stale client (one whose sequence is *ahead* of the store) to rebuild from the
 snapshot. Replay is clamped to `seq <= snapshot.seq`.
 
+**The workspace registry.** `#workspaces` is every repository Mamachi may
+target; `#workspace` is only the active one, the default for capture and editor
+traffic. `workspace.select` and `workspace.focus` both register and activate;
+`workspace.remove` deregisters and refuses while that repository has a running
+or queued task, and refuses to empty the registry. Every client payload that
+carries `workspace` also carries `workspaces`, active first.
+
 **Boundary checks worth knowing.** `task.submit` requires
-`payload.repositoryId` to equal the selected workspace and every attachment id
-to resolve inside it, both *before* the controller sees the command.
+`payload.repositoryId` to be a **registered** repository — not necessarily the
+active one, which is what lets one voice turn dispatch work to several
+repositories. Editor captures must belong to the target repository; a
+`screenshot` artifact is not repository content and may attach to any
+registered repository. Both are checked *before* the controller sees the
+command.
 `editor.state` accepts metadata only — `{workspace, path, version, dirty, open}`
 — never document content. Captured context is capped at 128 KiB. Screenshots
 must be an absolute `.png`/`.jpg`/`.jpeg` path and are copied into
@@ -352,7 +380,7 @@ returning `tier ∈ {automatic, visual_approval, reject}`:
 | 1 | `rm -rf /`, `mkfs`/`diskutil eraseDisk`, fork bomb | **reject** / `unsupported` |
 | 2 | credential access: `*_API_KEY`, `MAMACHI_TOKEN`, `AWS_*`, `GITHUB_TOKEN`, `.env`, `.ssh/`, `id_rsa`, `security find-*-password`, bare `env`/`printenv`/`export` | **reject** / `credential_access` |
 | 3 | purchase / checkout / `stripe payment` | approval / `purchase` |
-| 4 | `npm\|bun\|cargo\|gem\|pypi\|twine publish`, `gh release`, `git push` | approval / `external_publication` |
+| 4 | `npm\|bun\|cargo\|gem\|pypi\|twine publish`, `gh release`, `gh pr create\|merge`, `gh repo create`, `git push` | approval / `external_publication` |
 | 5 | `vercel\|netlify\|fly\|railway\|firebase deploy`, `kubectl apply`, `terraform apply` | approval / `deployment` |
 | 6 | `git reset --hard`, `clean`, `restore`, `checkout --`, `switch`, `branch -D`, `rebase`, `commit`, `push`, `tag -d` | approval / `destructive_git` |
 | 7 | `rm`, `shred`, `dd`, `chmod -R`, output redirection | approval / `destructive_filesystem` |
@@ -491,11 +519,20 @@ consumers; nothing calls them to "start work".
 
 ### 5.2 Dispatch
 
-`CodingRunner` holds `Record<CodingBackend, CodingBackendRunner>`, built eagerly
-— all backends live for the whole daemon lifetime, one is `#activeBackend`.
-On `task.started`/`task.resumed`, a task with a persisted
-`codingSession.backend` **pins** to it; otherwise `RuntimeSettings.codingBackend`
-decides. A task never silently migrates between backends or accounts.
+`CodingRunner` is a **lane manager**: `Map<taskId, {backend, runner}>`. Runners
+hold single-task state (child process, coding session, `WorkspaceGuard`
+fingerprint), so concurrency comes from instantiating one runner per task rather
+than from sharing a backend singleton.
+
+A lane opens on `task.started`/`task.resumed` and lives until the task is
+terminal, so a pause/resume cycle keeps the same agent session. At lane creation
+a task with a persisted `codingSession.backend` **pins** to it; otherwise
+`RuntimeSettings.codingBackend` decides. A task never silently migrates between
+backends or accounts. `askCoder`/`steer`/`followUp` address a lane by `taskId`
+and return `false` when no such agent is live.
+
+Two lanes never share a working tree because the controller allows at most one
+active task per repository ([§4.5](#45-task-lifecycle)).
 
 ### 5.3 Embedded OMP (`omp-runner.ts`)
 
@@ -526,8 +563,12 @@ authenticated loopback policy service; native `PreToolUse` hooks synchronously
 submit every proposed tool call to `assessToolCall` and deny on service failure.
 The CLIs retain their native workspace sandbox as a second boundary.
 
-`--add-dir <repo>/.git` appears only for an explicit commit task — a
-deliberate, narrow escalation.
+`--add-dir <repo>/.git` appears only when the accepted spec's
+`delivery` is `commit` or `pull_request` — a deliberate, narrow escalation
+driven by the specification, never by the wording of the objective. Under
+`pull_request` the agent branches, commits, pushes, and runs `gh pr create`;
+the push and the PR each raise their own fingerprinted permission card
+([§4.9](#49-policy)).
 
 ### 5.5 Adding a fourth backend
 
@@ -599,6 +640,13 @@ tests.
 | `control_computer`, `resolve_computer_control` | mutates the Mac, not the controller |
 
 Every schema is `additionalProperties: false`.
+
+**Addressing agents and repositories.** `get_task_status` with `taskId: null`
+returns one entry per running agent; every other task tool takes an exact
+`taskId`. `submit_task` takes any registered `repositoryId` and a required
+`delivery`, so fanning one change across repositories is one call per
+repository — there is no batch tool, and each task keeps its own spec,
+lane, evidence, and pull request.
 
 **What the voice model cannot do.** There is no tool for reading a file, writing
 or editing a file, listing a directory, running git, running tests, or running a

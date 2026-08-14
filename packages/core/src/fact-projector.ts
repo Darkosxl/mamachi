@@ -42,7 +42,8 @@ export interface TaskFacts {
 
 export interface FactSnapshot {
   seq: number;
-  activeTask: TaskFacts | null;
+  /// Facts for every task holding a repository lane, one per running agent.
+  activeTasks: TaskFacts[];
   tasks: TaskFacts[];
 }
 
@@ -57,7 +58,9 @@ export class FactProjector {
     const tasks = snapshot.tasks.map((task) => this.projectTask(task, snapshot.seq));
     return {
       seq: snapshot.seq,
-      activeTask: tasks.find((facts) => facts.taskId === snapshot.activeTaskId) ?? null,
+      activeTasks: snapshot.activeTaskIds.flatMap(
+        (taskId) => tasks.find((facts) => facts.taskId === taskId) ?? [],
+      ),
       tasks,
     };
   }

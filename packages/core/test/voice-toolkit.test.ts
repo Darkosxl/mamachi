@@ -52,7 +52,7 @@ function makeTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
 function makeSnapshot(tasks: TaskRecord[] = [makeTask()]): ControllerSnapshot {
   return {
     seq: 1,
-    activeTaskId: tasks[0]?.id ?? null,
+    activeTaskIds: tasks[0] ? [tasks[0].id] : [],
     queue: tasks.map((task) => task.id),
     tasks,
     runs: [],
@@ -161,7 +161,7 @@ describe("createVoiceToolkit", () => {
     ]);
     expect(toolkit.tools().every((tool) => tool.type === "function" && tool.parameters["type"] === "object")).toBe(true);
     const instructions = toolkit.instructions();
-    expect(instructions).toContain("# Current workspace\n/repo");
+    expect(instructions).toContain("# Registered repositories\nActive: /repo");
     expect(instructions).toContain("Enabled capability categories: applications, shell.");
     expect(instructions).toContain("Confirmation policy: always.");
     toolkit.dispose();
@@ -224,15 +224,51 @@ describe("createVoiceToolkit", () => {
       queuePosition: 0,
     });
 
-    // taskId null resolves the active task, as in the realtime executor.
-    const step = asRecord(await toolkit.execute("get_task_status", { taskId: null, view: "current_step" }));
-    expect(step["currentStep"]).toBe("Editing auth.ts");
-    expect(stringField(step["recentActivity"], "summary")).toBe("coder.tool: bash");
+    // taskId null reports every agent holding a repository lane.
+    const all = asRecord(await toolkit.execute("get_task_status", { taskId: null, view: "current_step" }));
+    const agents = all["agents"] as Record<string, unknown>[];
+    expect(agents).toHaveLength(1);
+    expect(agents[0]?.["currentStep"]).toBe("Editing auth.ts");
+    expect(stringField(agents[0]?.["recentActivity"], "summary")).toBe("coder.tool: bash");
 
     expect(await toolkit.execute("get_task_status", { taskId: "missing", view: "brief" })).toEqual({
       status: "idle",
       queue: ["task-1"],
     });
+    toolkit.dispose();
+  });
+
+  test("reports every running agent when no task is addressed", async () => {
+    const alpha = makeTask({ id: "task-alpha", repositoryId: "/alpha" });
+    const beta = makeTask({
+      id: "task-beta",
+      repositoryId: "/beta",
+      state: "awaiting_user",
+      pendingQuestion: "Which migration should I run?",
+    });
+    const toolkit = createVoiceToolkit(
+      makeHost({
+        getSnapshot: () => ({
+          seq: 4,
+          activeTaskIds: [alpha.id, beta.id],
+          queue: [],
+          tasks: [alpha, beta],
+          runs: [],
+          confirmations: [],
+          questions: [],
+        }),
+      }).host,
+    );
+
+    const status = asRecord(await toolkit.execute("get_task_status", { taskId: null, view: "brief" }));
+    const agents = status["agents"] as Record<string, unknown>[];
+    expect(agents.map((agent) => agent["repositoryId"])).toEqual(["/alpha", "/beta"]);
+    expect(agents.map((agent) => agent["state"])).toEqual(["running", "awaiting_user"]);
+
+    // An exact task id still addresses exactly one agent.
+    const one = asRecord(await toolkit.execute("get_task_status", { taskId: "task-beta", view: "brief" }));
+    expect(one["id"]).toBe("task-beta");
+    expect(one["agents"]).toBeUndefined();
     toolkit.dispose();
   });
 

@@ -1,7 +1,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ActionResult, DomainEvent } from "@mamachi/protocol";
+import type { ActionResult, DomainEvent, TaskDelivery } from "@mamachi/protocol";
 import type { EvidenceArtifact, ToolEvidenceInput } from "./artifact-store.ts";
 import type { TaskRecord } from "./domain.ts";
 import {
@@ -231,15 +231,36 @@ function commandFromInput(input: Record<string, unknown>): string {
   return nonEmptyString(input["command"]) ?? nonEmptyString(input["cmd"]) ?? "";
 }
 
+/// The accepted specification decides whether the agent may write git
+/// metadata — never the wording of the objective.
+function taskDelivery(task: TaskRecord): TaskDelivery {
+  return task.spec.delivery ?? "working_tree";
+}
+
 function taskAllowsGitMetadataWrite(task: TaskRecord): boolean {
-  if (task.spec.constraints.some((constraint) =>
-    /\b(?:do not|don't|must not|never)\s+(?:git\s+)?(?:commit|stage)\b/i.test(constraint)
-  )) {
-    return false;
+  return taskDelivery(task) !== "working_tree";
+}
+
+/// Delivery-specific closing instructions appended to the task prompt.
+function deliveryInstructions(task: TaskRecord): string[] {
+  switch (taskDelivery(task)) {
+    case "commit":
+      return [
+        "Delivery: commit. Stage and commit your verified work in this repository with a concise conventional-commit message.",
+        "Do not switch branches, push, publish, deploy, or access credentials.",
+      ];
+    case "pull_request":
+      return [
+        "Delivery: pull request. After verification succeeds, create a branch, commit your work, push it, and open a pull request with `gh pr create`.",
+        "Push and pull-request creation each raise a permission card the user approves; if one is denied, stop and report that instead of retrying.",
+        "Report the pull request URL verbatim in your final summary.",
+        "Do not publish, deploy, or access credentials.",
+      ];
+    case "working_tree":
+      return [
+        "Delivery: working tree. Preserve pre-existing user changes. Do not commit, switch branches, publish, deploy, or access credentials.",
+      ];
   }
-  return [task.spec.objective, ...task.spec.acceptanceCriteria].some((requirement) =>
-    /\b(?:commit|commits|committed|committing|stage|staged|staging)\b/i.test(requirement)
-  );
 }
 
 function taskPrompt(
@@ -271,7 +292,6 @@ function taskPrompt(
         "The previous process may have stopped during a tool action. Do not replay an unknown action. Inspect current repository state first.",
       ]
     : [];
-  const gitMetadataWriteAllowed = taskAllowsGitMetadataWrite(task);
   return [
     resumed
       ? `Resume task ${task.id} under accepted specification revision ${task.revision}. Re-read affected files before editing.`
@@ -289,9 +309,7 @@ function taskPrompt(
     ...capturedContext,
     "",
     "Work autonomously inside this repository until the task is complete.",
-    gitMetadataWriteAllowed
-      ? "The accepted task explicitly authorizes staging and committing inside this repository. Do not switch branches, publish, deploy, or access credentials."
-      : "Preserve pre-existing user changes. Do not commit, switch branches, publish, deploy, or access credentials.",
+    ...deliveryInstructions(task),
     "Use the agent's repository tools and verify the changed behavior with the smallest authoritative command.",
     "If one missing user decision makes further work unsafe, end with exactly `MAMACHI_NEEDS_INPUT: <one concise question>`.",
     "Otherwise end with a concise evidence-based summary. Do not claim completion before verification succeeds.",
@@ -757,6 +775,12 @@ export class ExternalCliRunner {
         ...(gitMetadataWriteAllowed
           ? ["-c", `sandbox_workspace_write.writable_roots=[${JSON.stringify(join(task.repositoryId, ".git"))}]`]
           : []),
+        // Pushing a branch and opening a pull request need the network, which
+        // the workspace-write sandbox denies by default. Every such command
+        // still passes the policy hook and its own permission card first.
+        ...(taskDelivery(task) === "pull_request"
+          ? ["-c", "sandbox_workspace_write.network_access=true"]
+          : []),
       ];
       if (this.#sessionId) {
         return [
@@ -805,7 +829,7 @@ export class ExternalCliRunner {
       settings,
       "--append-system-prompt",
       gitMetadataWriteAllowed
-        ? "Mamachi is supervising this coding run. The accepted task authorizes staging and committing inside the selected repository. Preserve user changes, avoid other external side effects, and verify before finishing."
+        ? `Mamachi is supervising this coding run. The accepted task's delivery is ${taskDelivery(task)}, which authorizes writing git metadata inside the selected repository. Preserve user changes, avoid unrelated external side effects, and verify before finishing.`
         : "Mamachi is supervising this coding run. Stay inside the selected repository, preserve user changes, avoid commits and external side effects, and verify before finishing.",
       ...(model ? ["--model", model] : []),
       ...(this.#sessionId ? ["--resume", this.#sessionId] : []),

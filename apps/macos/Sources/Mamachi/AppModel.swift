@@ -5,11 +5,16 @@ import Foundation
 @MainActor
 final class AppModel: ObservableObject {
     @Published var workspace: String
+    /// Every repository the daemon may target, active one first.
+    @Published var workspaces: [String] = []
     @Published var daemonConnected = false
     @Published var voiceState: VoiceConnectionState = .disconnected
     @Published var isEngaged = false
     @Published var microphoneLevel = 0.0
-    @Published var activeTaskId: String?
+    /// One running agent per repository, ordered by repository.
+    @Published var activeTaskIds: [String] = []
+    /// Which agent the overlay is showing. Sticky while that agent is running.
+    @Published var focusedTaskId: String?
     @Published var queue: [String] = []
     @Published var tasks: [TaskViewState] = []
     @Published var confirmations: [ConfirmationViewState] = []
@@ -70,13 +75,28 @@ final class AppModel: ObservableObject {
     private var errorDismissTask: Task<Void, Never>?
     private var codingAgentMonitorTask: Task<Void, Never>?
 
+    /// Every running agent, in the daemon's repository order.
+    var activeTasks: [TaskViewState] {
+        activeTaskIds.compactMap { id in tasks.first(where: { $0.id == id }) }
+    }
+
+    /// The agent the overlay speaks for. Views stay single-agent; the user
+    /// changes which agent that is with `focusTask`.
     var activeTask: TaskViewState? {
-        guard let activeTaskId else { return nil }
-        return tasks.first(where: { $0.id == activeTaskId })
+        let active = activeTasks
+        if let focusedTaskId, let focused = active.first(where: { $0.id == focusedTaskId }) {
+            return focused
+        }
+        return active.first
+    }
+
+    func focusTask(_ taskId: String) {
+        focusedTaskId = taskId
     }
 
     var pendingConfirmation: ConfirmationViewState? {
-        confirmations.first(where: { $0.taskId == activeTaskId && $0.state == "pending" })
+        let active = Set(activeTaskIds)
+        return confirmations.first(where: { active.contains($0.taskId) && $0.state == "pending" })
     }
 
     var pendingConfirmations: [ConfirmationViewState] {
@@ -194,6 +214,8 @@ final class AppModel: ObservableObject {
             ?? ProcessInfo.processInfo.environment["MAMACHI_WORKSPACE"]
             ?? (try? DaemonProcess.projectRoot().path)
             ?? FileManager.default.homeDirectoryForCurrentUser.path
+        // The daemon replaces this with its own registry on `server.ready`.
+        workspaces = [workspace]
 
         daemon.onRestart = { [weak self] ready in
             guard let self else { return }
@@ -557,10 +579,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Activates an already registered repository without opening the picker.
+    func selectWorkspace(_ path: String) {
+        workspace = path
+        UserDefaults.standard.set(path, forKey: "workspace")
+        ipc.sendRequest(type: "workspace.select", payload: ["path": path])
+    }
+
+    /// Deregisters a repository. The daemon refuses while that repository has
+    /// a running or queued agent.
+    func removeWorkspace(_ path: String) {
+        ipc.sendRequest(type: "workspace.remove", payload: ["path": path])
+    }
+
+    /// Registers an additional repository and makes it active. Previously
+    /// selected repositories stay registered and targetable.
     func chooseWorkspace() {
         let panel = NSOpenPanel()
-        panel.title = "Select a coding workspace"
-        panel.prompt = "Use Workspace"
+        panel.title = "Add a coding repository"
+        panel.prompt = "Add Repository"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
@@ -764,6 +801,7 @@ final class AppModel: ObservableObject {
             errorMessage = nil
             syncRuntimeSettings()
             ipc.reportVoiceEngagement(isEngaged, playback: nil)
+            applyWorkspaces(payload)
             applySnapshot(payload["snapshot"] as? [String: Any])
             applyFacts(payload["facts"] as? [String: Any])
         case "response":
@@ -778,10 +816,12 @@ final class AppModel: ObservableObject {
         case "domain.event":
             handleDomainEvent(payload)
         case "state.snapshot":
+            applyWorkspaces(payload)
             applySnapshot(payload["snapshot"] as? [String: Any])
             applyFacts(payload["facts"] as? [String: Any])
         case "workspace.changed":
             if let path = payload["path"] as? String { workspace = path }
+            applyWorkspaces(payload)
         case "context.captured":
             if
                 let id = payload["id"] as? String,
@@ -954,9 +994,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func applyWorkspaces(_ payload: [String: Any]) {
+        guard let registered = payload["workspaces"] as? [String], !registered.isEmpty else { return }
+        workspaces = registered
+        if let active = registered.first { workspace = active }
+    }
+
     private func applySnapshot(_ rawSnapshot: [String: Any]?) {
         guard let rawSnapshot else { return }
-        activeTaskId = rawSnapshot["activeTaskId"] as? String
+        activeTaskIds = rawSnapshot["activeTaskIds"] as? [String] ?? []
+        if let focusedTaskId, !activeTaskIds.contains(focusedTaskId) { self.focusedTaskId = nil }
         queue = rawSnapshot["queue"] as? [String] ?? []
         guard let rawTasks = rawSnapshot["tasks"] as? [[String: Any]] else { return }
         let previousByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
@@ -978,6 +1025,7 @@ final class AppModel: ObservableObject {
                 terminalSummary: rawTask["terminalSummary"] as? String,
                 recentActivity: previous?.recentActivity
             )
+            task.repositoryId = rawTask["repositoryId"] as? String ?? ""
             task.pendingQuestion = rawTask["pendingQuestion"] as? String
             task.createdAt = Self.parseDate(rawTask["createdAt"])
             task.specHistory = (rawTask["specHistory"] as? [[String: Any]] ?? []).compactMap { entry in
@@ -1053,11 +1101,14 @@ final class AppModel: ObservableObject {
                 state: state
             )
         }
-        if
-            let activeTaskId,
-            let question = tasks.first(where: { $0.id == activeTaskId })?.pendingQuestion
+        // Any running agent may be blocked; surface the first one waiting, and
+        // say which repository it belongs to when more than one is running.
+        if let blocked = activeTasks.first(where: { $0.pendingQuestion?.isEmpty == false }),
+           let question = blocked.pendingQuestion
         {
-            attentionMessage = question
+            attentionMessage = activeTaskIds.count > 1
+                ? "\(blocked.repositoryName): \(question)"
+                : question
         }
     }
 

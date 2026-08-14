@@ -1,3 +1,4 @@
+import { taskDeliveryModes, type TaskDelivery } from "@mamachi/protocol";
 import type { CapturedContext, ContextKind } from "./artifact-store.ts";
 import {
   computerActions,
@@ -95,6 +96,15 @@ Brainstorming, hypotheticals, examples, and side discussion are non-operative. A
 # Active work
 Coding continues after submit_task returns. Stay available for unrelated conversation. For status, use get_task_status. Do not narrate routine tools. Surface blockers, consequential changes, requested status, and completion. Controller completion, failure, and input-needed events require an immediate brief update; never wait for the user to ask.
 
+# Concurrent agents
+Several coding agents can run at once, one per repository. A task submitted for a repository whose agent is busy is queued until that agent finishes; a task for a free repository starts immediately. Call get_task_status with taskId null for every running agent, and with an exact taskId for one of them. Every other task tool requires the exact taskId. When more than one agent is running, name the agent by its repository or objective before reporting its state, and never merge two agents' progress into one claim. If the user's instruction does not identify which agent they mean, ask before acting.
+
+# Multiple repositories
+submit_task accepts any registered repository, not only the active one. Call get_workspace with view "available" to read the registered repositories; never invent a path, and never submit to a repository absent from that list — ask the user to add it instead. For one change that spans several repositories, call submit_task once per repository, each with its own repository-specific objective and acceptance criteria. Report the fan-out as one sentence naming the repositories, not one sentence per submission.
+
+# Delivery
+submit_task requires delivery. Use working_tree by default: the agent verifies and stops, leaving the edits uncommitted for the user to review. Use commit only when the user asked for a commit. Use pull_request only when the user asked for a pull request or explicitly asked to open one across repositories; the agent then branches, commits, pushes, and opens the pull request, and the push still raises a permission card the user approves. Never upgrade delivery on your own, and never claim a pull request exists without a tool result carrying its URL.
+
 # Workspace inspection
 You cannot inspect the repository yourself. Any request whose answer depends on current workspace state—including latest commits, branches, files, code, dependencies, tests, diagnostics, or logs—MUST call inspect_workspace. Never answer these from memory and never ask the user to run a command for you.
 
@@ -130,8 +140,9 @@ Default to one short spoken sentence of at most 20 words. Do not restate the req
 # Audio
 If audio is unclear, ask briefly rather than guessing. If audio is silence, media, background speech, or not addressed to you, call wait_for_user and remain silent.
 
-# Current workspace
-${this.#host.getWorkspace()}
+# Registered repositories
+Active: ${this.#host.getWorkspace()}
+All: ${(this.#host.getAvailableWorkspaces?.() ?? [this.#host.getWorkspace()]).join(", ")}
 `;
   }
 
@@ -183,7 +194,8 @@ ${this.#host.getWorkspace()}
       {
         type: "function",
         name: "submit_task",
-        description: "Start or queue a fully specified coding task in a selected repository.",
+        description:
+          "Start or queue a fully specified coding task in one registered repository. Call once per repository to fan work out.",
         parameters: {
           type: "object",
           additionalProperties: false,
@@ -194,14 +206,29 @@ ${this.#host.getWorkspace()}
             constraints: { type: "array", items: { type: "string", minLength: 1 } },
             attachmentIds: { type: "array", items: { type: "string", minLength: 1 } },
             codingProfileId: { type: ["string", "null"] },
+            delivery: {
+              type: "string",
+              enum: [...taskDeliveryModes],
+              description:
+                "working_tree leaves verified edits uncommitted; commit also commits them; pull_request also branches, pushes, and opens a pull request.",
+            },
           },
-          required: ["repositoryId", "objective", "acceptanceCriteria", "constraints", "attachmentIds", "codingProfileId"],
+          required: [
+            "repositoryId",
+            "objective",
+            "acceptanceCriteria",
+            "constraints",
+            "attachmentIds",
+            "codingProfileId",
+            "delivery",
+          ],
         },
       },
       {
         type: "function",
         name: "get_task_status",
-        description: "Read one authoritative view of a task or the active task.",
+        description:
+          "Read one authoritative view of a task by ID, or of every running agent when taskId is null.",
         parameters: {
           type: "object",
           additionalProperties: false,
@@ -514,7 +541,15 @@ ${this.#host.getWorkspace()}
       case "submit_task": {
         assertOnlyKeys(
           input,
-          ["repositoryId", "objective", "acceptanceCriteria", "constraints", "attachmentIds", "codingProfileId"],
+          [
+            "repositoryId",
+            "objective",
+            "acceptanceCriteria",
+            "constraints",
+            "attachmentIds",
+            "codingProfileId",
+            "delivery",
+          ],
           name,
         );
         const repositoryId = requireString(input["repositoryId"], "repositoryId");
@@ -523,12 +558,24 @@ ${this.#host.getWorkspace()}
         const constraints = requireStringArray(input["constraints"], "constraints", true);
         const attachmentIds = requireStringArray(input["attachmentIds"], "attachmentIds", true);
         const codingProfileId = requireNullableString(input["codingProfileId"], "codingProfileId");
+        const delivery = input["delivery"];
+        if (delivery !== undefined && !taskDeliveryModes.includes(delivery as TaskDelivery)) {
+          throw new Error(`delivery must be one of ${taskDeliveryModes.join(", ")}`);
+        }
         const result = await this.#host.executeCommand({
           id: Bun.randomUUIDv7(),
           type: "task.submit",
           actor: "voice",
           expectedRevision: null,
-          payload: { repositoryId, objective, acceptanceCriteria, constraints, attachmentIds, codingProfileId },
+          payload: {
+            repositoryId,
+            objective,
+            acceptanceCriteria,
+            constraints,
+            attachmentIds,
+            codingProfileId,
+            ...(delivery === undefined ? {} : { delivery: delivery as TaskDelivery }),
+          },
         });
         if (result.status === "accepted") {
           for (const id of attachmentIds) this.#pendingContext.delete(id);
@@ -543,6 +590,15 @@ ${this.#host.getWorkspace()}
         const view = input["view"];
         const views = new Set(["brief", "current_step", "plan", "queue", "changes", "verification", "decisions"]);
         if (typeof view !== "string" || !views.has(view)) throw new Error("get_task_status view is invalid");
+        if (input["taskId"] === null) {
+          // Null means "every agent I am running", so an unqualified status
+          // question is answered across all lanes instead of one arbitrary task.
+          const agents = this.#activeTasks();
+          return {
+            agents: agents.map((agent) => this.#status(agent, view)),
+            queue: this.#host.getSnapshot().queue,
+          };
+        }
         const task = this.#resolveTask(input["taskId"]);
         if (!task) return { status: "idle", queue: this.#host.getSnapshot().queue };
         return this.#status(task, view);
@@ -1119,12 +1175,23 @@ ${this.#host.getWorkspace()}
     throw new Error("Timed out waiting for the coding agent to reach a safe pause boundary");
   }
 
+  /// Every agent holding a repository lane. Falls back to the most recent task
+  /// so a question asked right after the last agent finished still answers.
+  #activeTasks(): TaskRecord[] {
+    const snapshot = this.#host.getSnapshot();
+    const active = snapshot.activeTaskIds.flatMap(
+      (taskId) => snapshot.tasks.find((task) => task.id === taskId) ?? [],
+    );
+    if (active.length > 0) return active;
+    const latest = snapshot.tasks.at(-1);
+    return latest ? [latest] : [];
+  }
+
   #resolveTask(taskId: unknown): TaskRecord | undefined {
     const snapshot = this.#host.getSnapshot();
     if (typeof taskId === "string") return snapshot.tasks.find((task) => task.id === taskId);
     if (taskId !== null) throw new Error("taskId must be a task ID or null");
-    if (snapshot.activeTaskId) return snapshot.tasks.find((task) => task.id === snapshot.activeTaskId);
-    return snapshot.tasks.at(-1);
+    return this.#activeTasks()[0];
   }
 
   #status(task: TaskRecord, view: string): unknown {

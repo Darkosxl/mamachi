@@ -36,6 +36,9 @@ export const TaskSpecSchema = {
     codingProfileId: {
       oneOf: [{ type: "string", minLength: 1 }, { type: "null" }],
     },
+    /// How finished work leaves the agent. Optional so specs persisted before
+    /// delivery existed still replay; absent means `working_tree`.
+    delivery: { enum: ["working_tree", "commit", "pull_request"] },
   },
   required: [
     "repositoryId",
@@ -46,6 +49,9 @@ export const TaskSpecSchema = {
     "codingProfileId",
   ],
 } as const;
+
+export const taskDeliveryModes = ["working_tree", "commit", "pull_request"] as const;
+export type TaskDelivery = (typeof taskDeliveryModes)[number];
 
 export type TaskSpec = FromSchema<typeof TaskSpecSchema>;
 

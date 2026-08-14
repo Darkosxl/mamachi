@@ -304,3 +304,56 @@ test("IPC artifact getters enforce task ownership", async () => {
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("IPC accepts tasks for any registered repository and guards deregistration", async () => {
+  const alpha = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-ipc-alpha-")));
+  const beta = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-ipc-beta-")));
+  const gamma = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-ipc-gamma-")));
+  const server = new MamachiIpcServer({ token: "multi-repo-token", port: 0, initialWorkspace: alpha });
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, {
+    headers: { Authorization: "Bearer multi-repo-token" },
+  });
+  const spec = {
+    objective: "Bump the shared dependency",
+    acceptanceCriteria: ["The build passes after the bump"],
+    constraints: [],
+    attachmentIds: [],
+    codingProfileId: null,
+  };
+  const submit = (repositoryId: string) =>
+    server.executeCommand({
+      id: Bun.randomUUIDv7(),
+      type: "task.submit",
+      actor: "voice",
+      expectedRevision: null,
+      payload: { repositoryId, ...spec },
+    });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", () => resolve());
+      socket.once("error", reject);
+    });
+
+    // Selecting registers, so beta stays targetable after focus returns to alpha.
+    const selected = await request(socket, "workspace.select", { path: beta });
+    expect((selected.result as { workspaces: string[] }).workspaces).toEqual([beta, alpha]);
+    await request(socket, "workspace.select", { path: alpha });
+
+    const both = await Promise.all([submit(alpha), submit(beta)]);
+    expect(both.map((result) => result.status)).toEqual(["accepted", "accepted"]);
+    expect(server.snapshot().activeTaskIds).toHaveLength(2);
+
+    const unregistered = await submit(gamma);
+    expect(unregistered.status === "rejected" && unregistered.code).toBe("workspace_mismatch");
+
+    // A repository running an agent cannot be deregistered out from under it.
+    const busy = await request(socket, "workspace.remove", { path: beta });
+    expect(busy.ok).toBeFalse();
+    expect(busy.error).toContain("Finish or cancel");
+  } finally {
+    socket.close();
+    server.close();
+    for (const directory of [alpha, beta, gamma]) rmSync(directory, { recursive: true, force: true });
+  }
+});

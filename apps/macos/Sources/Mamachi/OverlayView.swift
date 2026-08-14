@@ -164,7 +164,11 @@ struct OverlayView: View {
     private var workspaceStatusRow: some View {
         HStack(spacing: 8) {
             RepositoryChip(workspace: model.workspace)
-            CodingStatusChip(task: model.activeTask, queueCount: model.queue.count)
+            CodingStatusChip(
+                task: model.activeTask,
+                queueCount: model.queue.count,
+                agentCount: model.activeTaskIds.count
+            )
             Spacer(minLength: 0)
         }
     }
@@ -222,6 +226,8 @@ struct OverlayView: View {
             attentionMessage: model.attentionMessage,
             hasPendingApproval: model.pendingConfirmation != nil,
             onControlTask: model.controlActiveTask,
+            activeTasks: model.activeTasks,
+            onFocusTask: model.focusTask,
             onReorderQueue: { taskId, offset in
                 model.moveQueuedTask(taskId, up: offset < 0)
             },
