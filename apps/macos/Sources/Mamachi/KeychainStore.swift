@@ -30,6 +30,7 @@ struct KeychainStore {
     private let realtimeAccount = "openai-realtime-api-key"
     private let legacyRealtimeAccount = "openai-api-key"
     private let elevenLabsAccount = "elevenlabs-api-key"
+    private let xaiAccount = "xai-api-key"
     private let encryptionAccount = "application-encryption-key-v1"
 
     func loadAPIKey() throws -> String? {
@@ -57,6 +58,18 @@ struct KeychainStore {
 
     func deleteElevenLabsKey() throws {
         try delete(account: elevenLabsAccount)
+    }
+
+    func loadXaiKey() throws -> String? {
+        try loadString(account: xaiAccount)
+    }
+
+    func saveXaiKey(_ key: String) throws {
+        try save(Data(key.utf8), account: xaiAccount)
+    }
+
+    func deleteXaiKey() throws {
+        try delete(account: xaiAccount)
     }
 
     func loadCodingCredential(for provider: CodingProvider) throws -> String? {

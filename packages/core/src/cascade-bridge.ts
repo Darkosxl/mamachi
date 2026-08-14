@@ -1147,6 +1147,7 @@ export class CascadeBridge implements VoiceBridge {
           JSON.stringify({
             workspace: this.#options.getWorkspace(),
             activeTaskId: snapshot.activeTaskId,
+            activeTaskIds: [],
             queue: snapshot.queue,
             events: events.map((event) => ({
               type: event.type,

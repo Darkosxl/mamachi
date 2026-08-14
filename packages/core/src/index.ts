@@ -5,6 +5,9 @@ export {
   createEmptyState,
   replayEvents,
   snapshotState,
+  scoutTaskIds,
+  activeTaskIds,
+  isActiveTask,
   type CodingRecoveryBoundary,
   type CodingSessionRecord,
   type ControllerSnapshot,
@@ -37,6 +40,13 @@ export {
 export { OmpRunner, type OmpRunnerOptions } from "./omp-runner.ts";
 export { RealtimeBridge } from "./realtime-bridge.ts";
 export { CascadeBridge } from "./cascade-bridge.ts";
+export {
+  GrokBridge,
+  defaultGrokEndpoint,
+  defaultGrokVoice,
+  defaultGrokVoiceModel,
+  type GrokBridgeOptions,
+} from "./grok-bridge.ts";
 export { createVoiceToolkit } from "./voice-toolkit.ts";
 export {
   cascadeReasoningEfforts,
@@ -80,6 +90,19 @@ export {
   type WorkspaceGuardDecision,
   type WorkspaceMutation,
 } from "./workspace-guard.ts";
+export {
+  WorkspaceRegistryStore,
+  type RegisteredWorkspace,
+} from "./workspace-registry-store.ts";
+export {
+  ALLOW_OPEN_PULL_REQUEST_CONSTRAINT,
+  createGithubPullRequest,
+  pullRequestEffectFingerprint,
+  taskAllowsOpenPullRequest,
+  type OpenPullRequestExecutor,
+  type OpenPullRequestInput,
+  type OpenPullRequestResult,
+} from "./pull-request.ts";
 export {
   codingBackends,
   defaultRuntimeSettings,

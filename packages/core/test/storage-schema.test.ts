@@ -72,7 +72,7 @@ describe("storage schema migrations", () => {
     const requiredTables = [
       "artifacts", "commands", "confirmations", "events", "intent_drafts", "memories", "projects",
       "questions", "runs", "schema_migrations", "task_spec_revisions", "tasks", "transcript_turns",
-      "voice_sessions",
+      "voice_sessions", "workspace_registry",
     ];
     const tables = db.query<{ name: string }, []>(
       "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",

@@ -32,6 +32,7 @@ function task(objective: string, codingProfileId: string | null = null): TaskRec
     codingSession: null,
     pendingQuestion: null,
     specHistory: [{ revision: 1, objective, revisedAt: new Date(0).toISOString() }],
+    pullRequestUrl: null,
   };
 }
 

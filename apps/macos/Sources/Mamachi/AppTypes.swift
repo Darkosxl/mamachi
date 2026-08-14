@@ -18,6 +18,9 @@ struct TaskViewState: Identifiable, Equatable {
     var state: String
     var revision: Int
     var objective: String
+    var repositoryId: String? = nil
+    /// "mutate" or "scout" when the task owns a live lane.
+    var lane: String? = nil
     var terminalSummary: String?
     var recentActivity: String?
     // Display-only facts populated as richer domain events land. Defaulted so
@@ -37,6 +40,7 @@ struct TaskViewState: Identifiable, Equatable {
     var changedFiles: [ChangedFileViewState] = []
     var evidence: [EvidenceViewState] = []
     var runBoundaries: [RunBoundaryViewState] = []
+    var pullRequestUrl: String? = nil
 
     var isTerminal: Bool {
         ["completed", "failed", "cancelled"].contains(state)
@@ -44,6 +48,12 @@ struct TaskViewState: Identifiable, Equatable {
 
     var stateLabel: String {
         state.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
+    var laneName: String {
+        let repo = repositoryId.map { ($0 as NSString).lastPathComponent } ?? "task"
+        if lane == "scout" { return "\(repo) · scout" }
+        return repo
     }
 
     var phaseLabel: String? {
@@ -199,6 +209,7 @@ enum InteractionMode: String, CaseIterable, Identifiable {
 enum VoiceEngine: String, CaseIterable, Identifiable {
     case realtime
     case cascade
+    case grok
 
     var id: String { rawValue }
 
@@ -206,6 +217,7 @@ enum VoiceEngine: String, CaseIterable, Identifiable {
         switch self {
         case .realtime: "Speech-to-speech (OpenAI Realtime)"
         case .cascade: "Cascaded (Scribe v2 → GPT-5.5 → ElevenLabs)"
+        case .grok: "Speech-to-speech (Grok Voice)"
         }
     }
 
@@ -213,6 +225,7 @@ enum VoiceEngine: String, CaseIterable, Identifiable {
         switch self {
         case .realtime: "One OpenAI Realtime model listens and speaks over a single WebSocket."
         case .cascade: "ElevenLabs Scribe v2 Realtime → GPT-5.5 (reasoning: none) → ElevenLabs Flash v2.5 · voice: Rachel"
+        case .grok: "xAI Grok speech-to-speech (`grok-voice-latest`) over a single WebSocket · voice: Eve"
         }
     }
 }

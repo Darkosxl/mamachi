@@ -36,6 +36,12 @@ export const TaskSpecSchema = {
     codingProfileId: {
       oneOf: [{ type: "string", minLength: 1 }, { type: "null" }],
     },
+    /// Optional for replay of pre-delivery specs; absent means working_tree.
+    delivery: {
+      enum: ["working_tree", "commit", "pull_request"],
+    },
+    /// Optional opaque id linking coordinated changes across repositories.
+    linkGroupId: { type: "string", minLength: 1 },
   },
   required: [
     "repositoryId",
@@ -203,6 +209,29 @@ export const CommandSchema = {
             decision: { enum: ["approve", "reject"] },
           },
           required: ["confirmationId", "decision"],
+        },
+      },
+      required: ["id", "type", "actor", "expectedRevision", "payload"],
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ...commandBaseProperties,
+        type: { const: "task.openPullRequest" },
+        expectedRevision: { type: "integer", minimum: 1 },
+        payload: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            ...taskIdentityPayloadProperties,
+            title: { type: "string", minLength: 1 },
+            body: { type: "string" },
+            baseBranch: { type: ["string", "null"] },
+            headBranch: { type: ["string", "null"] },
+            draft: { type: "boolean" },
+          },
+          required: ["taskId", "title", "body", "baseBranch", "headBranch", "draft"],
         },
       },
       required: ["id", "type", "actor", "expectedRevision", "payload"],
@@ -471,6 +500,44 @@ export const EventPayloadSchemas = {
     },
     required: ["taskIds"],
   },
+  "pullRequest.requested": {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      confirmationId: IdSchema,
+      title: { type: "string", minLength: 1 },
+      body: { type: "string" },
+      baseBranch: { type: ["string", "null"] },
+      headBranch: { type: ["string", "null"] },
+      draft: { type: "boolean" },
+      provider: { const: "github" },
+    },
+    required: ["confirmationId", "title", "body", "baseBranch", "headBranch", "draft", "provider"],
+  },
+  "pullRequest.opened": {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      confirmationId: IdSchema,
+      url: { type: "string", minLength: 1 },
+      title: { type: "string", minLength: 1 },
+      baseBranch: { type: ["string", "null"] },
+      headBranch: { type: ["string", "null"] },
+      draft: { type: "boolean" },
+      provider: { const: "github" },
+    },
+    required: ["confirmationId", "url", "title", "baseBranch", "headBranch", "draft", "provider"],
+  },
+  "pullRequest.failed": {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      confirmationId: IdSchema,
+      error: { type: "string", minLength: 1 },
+      provider: { const: "github" },
+    },
+    required: ["confirmationId", "error", "provider"],
+  },
 } as const;
 
 export interface EventPayloadByType {
@@ -498,6 +565,9 @@ export interface EventPayloadByType {
   "approval.resolved": FromSchema<(typeof EventPayloadSchemas)["approval.resolved"]>;
   "approval.consumed": FromSchema<(typeof EventPayloadSchemas)["approval.consumed"]>;
   "queue.reordered": FromSchema<(typeof EventPayloadSchemas)["queue.reordered"]>;
+  "pullRequest.requested": FromSchema<(typeof EventPayloadSchemas)["pullRequest.requested"]>;
+  "pullRequest.opened": FromSchema<(typeof EventPayloadSchemas)["pullRequest.opened"]>;
+  "pullRequest.failed": FromSchema<(typeof EventPayloadSchemas)["pullRequest.failed"]>;
 }
 
 export type EventType = keyof EventPayloadByType;

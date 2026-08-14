@@ -15,9 +15,11 @@ The integrated loop works end to end:
 > OMP / Codex / Claude session → evidence-gated completion → spoken brief and
 > inspectable artifacts
 
-It is local-first and runs one mutating coding job at a time. Conversation,
-status queries, safe steering, and unrelated queued work all remain available
-while coding runs.
+It is local-first and runs at most one mutating coding job per registered
+repository (parallel across repos). Conversation, status queries, safe steering,
+and unrelated queued work all remain available while coding runs. A durable
+workspace registry, first-class pull-request opening (authorized + approved),
+and optional Grok Voice are implemented.
 
 ## Verification
 
@@ -31,12 +33,13 @@ MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 Those are deterministic suites — in-memory SQLite, mock provider servers,
 injected clocks, process seams. They cover the protocol, controller, storage
 and migrations, encryption, policy, the evidence gate, the fact projector, the
-observer, the workspace guard, both coding-backend runners, both voice engines,
-computer control, the IPC server, and the VS Code client.
+observer, the workspace guard, coding-backend runners, voice engines (including
+Grok), computer control, the IPC server, workspace registry, pull-request flow,
+and the VS Code client.
 
-Provider-facing behavior (real Realtime turns, real Scribe/Flash cascade turns,
-real backend logins, microphone and wake-gesture handling on physical hardware)
-is exercised manually and is **not** covered by automated tests.
+Provider-facing behavior (real Realtime/Grok turns, real Scribe/Flash cascade
+turns, real backend logins, microphone and wake-gesture handling on physical
+hardware) is exercised manually and is **not** covered by automated tests.
 
 ---
 
@@ -44,7 +47,7 @@ is exercised manually and is **not** covered by automated tests.
 
 ### Protocol, controller, persistence
 
-- Strict JSON Schemas for 8 commands and 24 events, `additionalProperties: false`
+- Strict JSON Schemas for 9 commands and 27 events, `additionalProperties: false`
   throughout, with generated Swift and TypeScript bindings and a codegen drift
   test.
 - UUIDv7 identities, idempotent command replay by id, optimistic revisions, and

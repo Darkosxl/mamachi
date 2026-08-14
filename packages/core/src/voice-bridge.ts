@@ -13,8 +13,9 @@ import type { VoiceBrief } from "./voice-brief-store.ts";
 
 /// Which voice pipeline serves the session. `realtime` is the existing
 /// OpenAI speech-to-speech bridge; `cascade` is STT (ElevenLabs Scribe v2
-/// Realtime) → LLM (GPT-5.5, Responses API) → TTS (ElevenLabs Flash v2.5).
-export const voiceEngines = ["realtime", "cascade"] as const;
+/// Realtime) → LLM (GPT-5.5, Responses API) → TTS (ElevenLabs Flash v2.5);
+/// `grok` is xAI Grok speech-to-speech (`grok-voice-latest`).
+export const voiceEngines = ["realtime", "cascade", "grok"] as const;
 export type VoiceEngine = (typeof voiceEngines)[number];
 
 /// GPT-5.5 renamed GPT-5's "minimal" to "none"; `none` is the low-latency
@@ -36,6 +37,7 @@ export interface PlaybackCursor {
 export interface VoiceConnectKeys {
   openaiApiKey?: string;
   elevenLabsApiKey?: string;
+  xaiApiKey?: string;
 }
 
 /// Common surface driven by the daemon for either voice pipeline.
@@ -60,6 +62,8 @@ export interface VoiceBridge {
 export interface VoiceHostCallbacks {
   getWorkspace: () => string;
   getAvailableWorkspaces?: () => readonly string[];
+  registerWorkspace?: (path: string, label?: string | null) => string;
+  unregisterWorkspace?: (path: string) => string;
   getCodingProfiles?: () => readonly string[];
   getComputerCapabilities?: () => readonly ComputerCapability[];
   getComputerConfirmationMode?: () => ComputerConfirmationMode;

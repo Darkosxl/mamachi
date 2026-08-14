@@ -71,7 +71,64 @@ describe("TaskController", () => {
     }
   });
 
-  test("prioritizes substantive coding work ahead of queued fast research", () => {
+  test("runs one mutating job per repository in parallel", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, {
+        validateEvidence: () => ({
+          valid: true,
+          implementationComplete: true,
+          verificationComplete: true,
+          explanation: "test evidence accepted",
+        }),
+      });
+      const alphaA = controller.handle({
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: { ...spec, repositoryId: "repo_alpha", objective: "Alpha first" },
+      });
+      const betaA = controller.handle({
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: { ...spec, repositoryId: "repo_beta", objective: "Beta first" },
+      });
+      const alphaB = controller.handle({
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: { ...spec, repositoryId: "repo_alpha", objective: "Alpha second" },
+      });
+      if (alphaA.status !== "accepted" || !alphaA.taskId) throw new Error("alpha A failed");
+      if (betaA.status !== "accepted" || !betaA.taskId) throw new Error("beta A failed");
+      if (alphaB.status !== "accepted" || !alphaB.taskId) throw new Error("alpha B failed");
+
+      let snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds.sort()).toEqual([alphaA.taskId, betaA.taskId].sort());
+      expect(snapshot.queue).toEqual([alphaB.taskId]);
+
+      const completion = controller.completeTask(
+        Bun.randomUUIDv7(),
+        alphaA.taskId,
+        "Alpha first done",
+        [Bun.randomUUIDv7()],
+      );
+      expect(completion.status).toBe("accepted");
+      snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds.sort()).toEqual([alphaB.taskId, betaA.taskId].sort());
+      expect(snapshot.queue).toEqual([]);
+      expect(snapshot.tasks.find((task) => task.id === betaA.taskId)?.state).toBe("running");
+      expect(snapshot.tasks.find((task) => task.id === alphaB.taskId)?.state).toBe("running");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("runs a scout lane beside a mutating job and queues a second scout", () => {
     const store = new EventStore();
     try {
       const controller = new TaskController(store);
@@ -80,12 +137,69 @@ describe("TaskController", () => {
       const secondResearchId = submit(controller, Bun.randomUUIDv7(), "fast");
       const codingTaskId = submit(controller);
 
-      expect(controller.snapshot().activeTaskId).toBe(activeTaskId);
-      expect(controller.snapshot().queue).toEqual([
-        codingTaskId,
-        firstResearchId,
-        secondResearchId,
-      ]);
+      const snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds).toEqual([activeTaskId]);
+      expect(snapshot.scoutTaskIds).toEqual([firstResearchId]);
+      expect(snapshot.queue).toEqual([codingTaskId, secondResearchId]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("defers starts that would exceed the concurrency budget", () => {
+    const previous = process.env["MAMACHI_MAX_CONCURRENT_AGENTS"];
+    process.env["MAMACHI_MAX_CONCURRENT_AGENTS"] = "1";
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store, {
+        validateEvidence: () => ({
+          valid: true,
+          implementationComplete: true,
+          verificationComplete: true,
+          explanation: "test evidence accepted",
+        }),
+      });
+      const first = submit(controller);
+      const second = controller.handle({
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: { ...spec, repositoryId: "repo_beta", objective: "Beta under budget" },
+      });
+      if (second.status !== "accepted" || !second.taskId) throw new Error("second submit failed");
+      let snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds).toEqual([first]);
+      expect(snapshot.queue).toEqual([second.taskId]);
+
+      expect(
+        controller.completeTask(Bun.randomUUIDv7(), first, "done", [Bun.randomUUIDv7()]).status,
+      ).toBe("accepted");
+      snapshot = controller.snapshot();
+      expect(snapshot.activeTaskIds).toEqual([second.taskId]);
+      expect(snapshot.queue).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env["MAMACHI_MAX_CONCURRENT_AGENTS"];
+      else process.env["MAMACHI_MAX_CONCURRENT_AGENTS"] = previous;
+      store.close();
+    }
+  });
+
+  test("normalizes delivery pull_request onto the accepted spec", () => {
+    const store = new EventStore();
+    try {
+      const controller = new TaskController(store);
+      const result = controller.handle({
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: { ...spec, delivery: "pull_request" },
+      });
+      if (result.status !== "accepted" || !result.taskId) throw new Error("expected accepted submit");
+      const task = controller.snapshot().tasks.find((candidate) => candidate.id === result.taskId);
+      expect(task?.spec.delivery).toBe("pull_request");
+      expect(task?.spec.constraints).toContain("allow_open_pull_request");
     } finally {
       store.close();
     }

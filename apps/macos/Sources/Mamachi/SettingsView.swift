@@ -6,6 +6,7 @@ struct SettingsView: View {
     @ObservedObject var diagnostics: DiagnosticsService
     @State private var apiKey = ""
     @State private var elevenLabsKey = ""
+    @State private var xaiKey = ""
     @State private var codingProvider: CodingProvider = .anthropic
     @State private var codingCredential = ""
     @State private var primaryModel: String
@@ -40,10 +41,14 @@ struct SettingsView: View {
             Section("Setup") {
                 HStack {
                     Label(
-                        model.hasAPIKey ? "Voice and chat ready" : "OpenAI Realtime key required",
-                        systemImage: model.hasAPIKey ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+                        voiceCredentialReady
+                            ? "Voice and chat ready"
+                            : voiceCredentialRequiredLabel,
+                        systemImage: voiceCredentialReady
+                            ? "checkmark.circle.fill"
+                            : "exclamationmark.circle.fill"
                     )
-                    .foregroundStyle(model.hasAPIKey ? .green : .orange)
+                    .foregroundStyle(voiceCredentialReady ? .green : .orange)
                     Spacer()
                     Label(
                         model.selectedCodingAgentStatus.ready
@@ -69,50 +74,69 @@ struct SettingsView: View {
                 Text(model.voiceEngine.detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                SecureField(model.hasAPIKey ? "Key stored in Keychain" : "OpenAI API key", text: $apiKey)
-                    .textContentType(.password)
-                HStack {
-                    Button(model.hasAPIKey ? "Replace Key" : "Save Key") {
-                        model.saveAPIKey(apiKey)
-                        apiKey = ""
-                    }
-                    .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if model.hasAPIKey {
-                        Button("Remove", role: .destructive) { model.saveAPIKey("") }
-                    }
-                    Spacer()
-                    Text(model.hasAPIKey ? "Stored in macOS Keychain" : "Required")
-                        .font(.caption)
-                        .foregroundStyle(model.hasAPIKey ? .green : .orange)
-                }
-
-                if model.voiceEngine == .cascade {
-                    SecureField(
-                        model.hasElevenLabsKey ? "ElevenLabs key stored in Keychain" : "ElevenLabs API key",
-                        text: $elevenLabsKey
-                    )
-                    .textContentType(.password)
+                if model.voiceEngine == .grok {
+                    SecureField(model.hasXaiKey ? "xAI key stored in Keychain" : "xAI API key", text: $xaiKey)
+                        .textContentType(.password)
                     HStack {
-                        Button(model.hasElevenLabsKey ? "Replace Key" : "Save Key") {
-                            model.saveElevenLabsKey(elevenLabsKey)
-                            elevenLabsKey = ""
+                        Button(model.hasXaiKey ? "Replace Key" : "Save Key") {
+                            model.saveXaiKey(xaiKey)
+                            xaiKey = ""
                         }
-                        .disabled(elevenLabsKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        if model.hasElevenLabsKey {
-                            Button("Remove", role: .destructive) { model.removeElevenLabsKey() }
+                        .disabled(xaiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if model.hasXaiKey {
+                            Button("Remove", role: .destructive) { model.removeXaiKey() }
                         }
                         Spacer()
-                        Text(model.hasElevenLabsKey ? "Stored in macOS Keychain" : "Required")
+                        Text(model.hasXaiKey ? "Stored in macOS Keychain" : "Required")
                             .font(.caption)
-                            .foregroundStyle(model.hasElevenLabsKey ? .green : .orange)
+                            .foregroundStyle(model.hasXaiKey ? .green : .orange)
                     }
-                    if !model.hasElevenLabsKey {
-                        Label(
-                            "Cascaded voice cannot connect until an ElevenLabs API key is added.",
-                            systemImage: "exclamationmark.triangle"
+                } else {
+                    SecureField(model.hasAPIKey ? "Key stored in Keychain" : "OpenAI API key", text: $apiKey)
+                        .textContentType(.password)
+                    HStack {
+                        Button(model.hasAPIKey ? "Replace Key" : "Save Key") {
+                            model.saveAPIKey(apiKey)
+                            apiKey = ""
+                        }
+                        .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if model.hasAPIKey {
+                            Button("Remove", role: .destructive) { model.saveAPIKey("") }
+                        }
+                        Spacer()
+                        Text(model.hasAPIKey ? "Stored in macOS Keychain" : "Required")
+                            .font(.caption)
+                            .foregroundStyle(model.hasAPIKey ? .green : .orange)
+                    }
+
+                    if model.voiceEngine == .cascade {
+                        SecureField(
+                            model.hasElevenLabsKey ? "ElevenLabs key stored in Keychain" : "ElevenLabs API key",
+                            text: $elevenLabsKey
                         )
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                        .textContentType(.password)
+                        HStack {
+                            Button(model.hasElevenLabsKey ? "Replace Key" : "Save Key") {
+                                model.saveElevenLabsKey(elevenLabsKey)
+                                elevenLabsKey = ""
+                            }
+                            .disabled(elevenLabsKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if model.hasElevenLabsKey {
+                                Button("Remove", role: .destructive) { model.removeElevenLabsKey() }
+                            }
+                            Spacer()
+                            Text(model.hasElevenLabsKey ? "Stored in macOS Keychain" : "Required")
+                                .font(.caption)
+                                .foregroundStyle(model.hasElevenLabsKey ? .green : .orange)
+                        }
+                        if !model.hasElevenLabsKey {
+                            Label(
+                                "Cascaded voice cannot connect until an ElevenLabs API key is added.",
+                                systemImage: "exclamationmark.triangle"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        }
                     }
                 }
             }
@@ -348,14 +372,31 @@ struct SettingsView: View {
             }
 
 
-            Section("Workspace") {
+            Section("Workspaces") {
                 HStack {
                     Image(systemName: "folder")
                     Text(model.workspace)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
+                    Text("Focused")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.availableWorkspaces.filter { $0 != model.workspace }, id: \.self) { path in
+                    HStack {
+                        Text(path)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .font(.caption)
+                        Spacer()
+                        Button("Focus") { model.focusWorkspace(path) }
+                        Button("Remove", role: .destructive) { model.unregisterWorkspace(path) }
+                    }
+                }
+                HStack {
                     Button("Choose…") { model.chooseWorkspace() }
+                    Button("Add…") { model.registerWorkspace() }
                 }
             }
 
@@ -367,7 +408,7 @@ struct SettingsView: View {
                 }
                 HStack {
                     Button("Connect") { model.connectVoice() }
-                        .disabled(!model.hasAPIKey || !model.daemonConnected)
+                        .disabled(!voiceCredentialReady || !model.daemonConnected)
                     Button("Disconnect") { model.disconnectVoice() }
                         .disabled(model.voiceState == .disconnected)
                     Spacer()
@@ -420,6 +461,22 @@ struct SettingsView: View {
 
     private var voiceEngine: Binding<VoiceEngine> {
         Binding(get: { model.voiceEngine }, set: model.setVoiceEngine)
+    }
+
+    private var voiceCredentialReady: Bool {
+        switch model.voiceEngine {
+        case .grok: return model.hasXaiKey
+        case .cascade: return model.hasAPIKey && model.hasElevenLabsKey
+        case .realtime: return model.hasAPIKey
+        }
+    }
+
+    private var voiceCredentialRequiredLabel: String {
+        switch model.voiceEngine {
+        case .grok: return "xAI API key required"
+        case .cascade: return "OpenAI and ElevenLabs keys required"
+        case .realtime: return "OpenAI Realtime key required"
+        }
     }
 
     private var activationKey: Binding<ActivationKey> {

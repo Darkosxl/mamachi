@@ -327,6 +327,24 @@ struct TaskDrawerView: View {
             }
         }
 
+        if let pullRequestUrl = task.pullRequestUrl, let url = URL(string: pullRequestUrl) {
+            DrawerDisclosure(
+                "Pull request",
+                systemImage: "arrow.triangle.pull",
+                count: 1,
+                tint: .blue,
+                initiallyExpanded: true
+            ) {
+                Link(destination: url) {
+                    Text(pullRequestUrl)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.blue)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+
         DrawerDisclosure(
             "Verification",
             systemImage: "checkmark.seal",

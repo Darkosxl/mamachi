@@ -48,6 +48,7 @@ function createTask(repositoryId: string, overrides: Partial<TaskRecord> = {}): 
     codingSession: null,
     pendingQuestion: null,
     specHistory: [{ revision: 1, objective: "Implement the requested behavior", revisedAt: new Date(0).toISOString() }],
+    pullRequestUrl: null,
     ...overrides,
   };
 }

@@ -5,11 +5,14 @@ import Foundation
 @MainActor
 final class AppModel: ObservableObject {
     @Published var workspace: String
+    @Published var availableWorkspaces: [String] = []
     @Published var daemonConnected = false
     @Published var voiceState: VoiceConnectionState = .disconnected
     @Published var isEngaged = false
     @Published var microphoneLevel = 0.0
     @Published var activeTaskId: String?
+    @Published var activeTaskIds: [String] = []
+    @Published var scoutTaskIds: [String] = []
     @Published var queue: [String] = []
     @Published var tasks: [TaskViewState] = []
     @Published var confirmations: [ConfirmationViewState] = []
@@ -22,6 +25,8 @@ final class AppModel: ObservableObject {
     @Published var needsAPIKey = false
     @Published var hasElevenLabsKey = false
     @Published var needsElevenLabsKey = false
+    @Published var hasXaiKey = false
+    @Published var needsXaiKey = false
     @Published var drawerExpanded = false
     @Published var collapsedOverlaySize: OverlaySizePreset
     @Published var expandedOverlaySize: OverlaySizePreset
@@ -73,6 +78,12 @@ final class AppModel: ObservableObject {
     var activeTask: TaskViewState? {
         guard let activeTaskId else { return nil }
         return tasks.first(where: { $0.id == activeTaskId })
+    }
+
+    /// Live mutating + scout lanes for the overlay mission strip.
+    var liveLaneTasks: [TaskViewState] {
+        let ids = activeTaskIds + scoutTaskIds
+        return ids.compactMap { id in tasks.first(where: { $0.id == id }) }
     }
 
     var pendingConfirmation: ConfirmationViewState? {
@@ -190,6 +201,7 @@ final class AppModel: ObservableObject {
         transcripts = (try? transcriptStore?.load()) ?? []
         hasAPIKey = ((try? keychain.loadAPIKey()) ?? nil) != nil
         hasElevenLabsKey = ((try? keychain.loadElevenLabsKey()) ?? nil) != nil
+        hasXaiKey = ((try? keychain.loadXaiKey()) ?? nil) != nil
         workspace = UserDefaults.standard.string(forKey: "workspace")
             ?? ProcessInfo.processInfo.environment["MAMACHI_WORKSPACE"]
             ?? (try? DaemonProcess.projectRoot().path)
@@ -451,6 +463,23 @@ final class AppModel: ObservableObject {
             return
         }
         do {
+            if voiceEngine == .grok {
+                guard let xaiKey = try keychain.loadXaiKey(), !xaiKey.isEmpty else {
+                    resumeEngagementAfterKey = isEngaged
+                    isEngaged = false
+                    ipc.reportVoiceEngagement(false, playback: nil)
+                    needsXaiKey = true
+                    errorMessage = "Add an xAI API key to use Grok voice."
+                    openSettings()
+                    return
+                }
+                needsXaiKey = false
+                voiceState = .connecting
+                ipc.reportVoiceEngagement(isEngaged, playback: nil)
+                ipc.sendRequest(type: "voice.connect", payload: ["xaiApiKey": xaiKey])
+                return
+            }
+
             guard let apiKey = try keychain.loadAPIKey(), !apiKey.isEmpty else {
                 resumeEngagementAfterKey = isEngaged
                 isEngaged = false
@@ -557,18 +586,81 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func saveXaiKey(_ rawKey: String) {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            removeXaiKey()
+            return
+        }
+        do {
+            try keychain.saveXaiKey(key)
+            hasXaiKey = true
+            needsXaiKey = false
+            let shouldEngage = resumeEngagementAfterKey
+            resumeEngagementAfterKey = false
+            if shouldEngage { isEngaged = true }
+            if shouldEngage || pendingText != nil { connectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeXaiKey() {
+        do {
+            try keychain.deleteXaiKey()
+            hasXaiKey = false
+            if voiceEngine == .grok { disconnectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func chooseWorkspace() {
         let panel = NSOpenPanel()
-        panel.title = "Select a coding workspace"
+        panel.title = "Select coding workspaces"
         panel.prompt = "Use Workspace"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.directoryURL = URL(filePath: workspace, directoryHint: .isDirectory)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        workspace = url.path
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let paths = panel.urls.map(\.path)
+        for path in paths.dropFirst() {
+            ipc.sendRequest(type: "workspace.register", payload: ["path": path])
+        }
+        guard let focused = paths.first else { return }
+        workspace = focused
         UserDefaults.standard.set(workspace, forKey: "workspace")
+        availableWorkspaces = Array(Set(availableWorkspaces + paths)).sorted()
         ipc.sendRequest(type: "workspace.select", payload: ["path": workspace])
+    }
+
+    func registerWorkspace() {
+        let panel = NSOpenPanel()
+        panel.title = "Add a coding workspace"
+        panel.prompt = "Add"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(filePath: workspace, directoryHint: .isDirectory)
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            ipc.sendRequest(type: "workspace.register", payload: ["path": url.path])
+        }
+    }
+
+    func unregisterWorkspace(_ path: String) {
+        guard path != workspace else {
+            errorMessage = "Focus a different workspace before removing this one."
+            return
+        }
+        ipc.sendRequest(type: "workspace.unregister", payload: ["path": path])
+    }
+
+    func focusWorkspace(_ path: String) {
+        workspace = path
+        UserDefaults.standard.set(workspace, forKey: "workspace")
+        ipc.sendRequest(type: "workspace.select", payload: ["path": path])
     }
 
     func controlActiveTask(_ action: String) {
@@ -781,7 +873,17 @@ final class AppModel: ObservableObject {
             applySnapshot(payload["snapshot"] as? [String: Any])
             applyFacts(payload["facts"] as? [String: Any])
         case "workspace.changed":
-            if let path = payload["path"] as? String { workspace = path }
+            if let path = payload["path"] as? String {
+                workspace = path
+                UserDefaults.standard.set(workspace, forKey: "workspace")
+            }
+            if let paths = payload["availableWorkspaces"] as? [String] {
+                availableWorkspaces = paths
+            }
+        case "workspace.registryChanged":
+            if let paths = payload["availableWorkspaces"] as? [String] {
+                availableWorkspaces = paths
+            }
         case "context.captured":
             if
                 let id = payload["id"] as? String,
@@ -930,6 +1032,27 @@ final class AppModel: ObservableObject {
                 notificationsEnabled: notifyOnAttention,
                 soundEnabled: reactionSoundsEnabled
             )
+        case "pullRequest.opened":
+            if let taskId, let url = detail["url"] as? String,
+               let index = tasks.firstIndex(where: { $0.id == taskId }) {
+                tasks[index].pullRequestUrl = url
+            }
+            reactions.notify(
+                id: "pr-\(taskId ?? ProtocolID.makeV7())",
+                title: "Pull request opened",
+                body: String(((detail["url"] as? String) ?? objective).prefix(220)),
+                notificationsEnabled: notifyOnCompletion,
+                soundEnabled: reactionSoundsEnabled
+            )
+        case "pullRequest.failed":
+            let error = detail["error"] as? String ?? "Pull request failed"
+            reactions.notify(
+                id: "pr-failed-\(taskId ?? ProtocolID.makeV7())",
+                title: "Pull request failed",
+                body: String(error.prefix(220)),
+                notificationsEnabled: notifyOnAttention,
+                soundEnabled: reactionSoundsEnabled
+            )
         default:
             break
         }
@@ -957,10 +1080,15 @@ final class AppModel: ObservableObject {
     private func applySnapshot(_ rawSnapshot: [String: Any]?) {
         guard let rawSnapshot else { return }
         activeTaskId = rawSnapshot["activeTaskId"] as? String
+        activeTaskIds = rawSnapshot["activeTaskIds"] as? [String]
+            ?? (activeTaskId.map { [$0] } ?? [])
+        scoutTaskIds = rawSnapshot["scoutTaskIds"] as? [String] ?? []
         queue = rawSnapshot["queue"] as? [String] ?? []
         guard let rawTasks = rawSnapshot["tasks"] as? [[String: Any]] else { return }
         let previousByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
         let rawRuns = rawSnapshot["runs"] as? [[String: Any]] ?? []
+        let mutatingSet = Set(activeTaskIds)
+        let scoutSet = Set(scoutTaskIds)
         tasks = rawTasks.compactMap { rawTask in
             guard
                 let id = rawTask["id"] as? String,
@@ -975,6 +1103,8 @@ final class AppModel: ObservableObject {
                 state: state,
                 revision: revision,
                 objective: objective,
+                repositoryId: rawTask["repositoryId"] as? String ?? spec["repositoryId"] as? String,
+                lane: scoutSet.contains(id) ? "scout" : (mutatingSet.contains(id) ? "mutate" : nil),
                 terminalSummary: rawTask["terminalSummary"] as? String,
                 recentActivity: previous?.recentActivity
             )

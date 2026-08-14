@@ -114,8 +114,21 @@ export function activate(context: vscode.ExtensionContext): void {
     await flushEditorState(path);
   }
 
+  async function registerAllWorkspaces(): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    for (const folder of folders) {
+      try {
+        await bridge.request("workspace.register", { path: folder.uri.fsPath });
+      } catch {
+        // Focus below still pins the active folder when registration races.
+      }
+    }
+  }
+
   bridge.onReady = () => {
-    void focusWorkspace().catch(() => {});
+    void registerAllWorkspaces()
+      .then(() => focusWorkspace())
+      .catch(() => {});
     for (const document of vscode.workspace.textDocuments) {
       const path = document.uri.fsPath;
       if (!desiredEditorStates.has(path) && !editorStateInFlight.has(path)) void reportEditorState(document, true);

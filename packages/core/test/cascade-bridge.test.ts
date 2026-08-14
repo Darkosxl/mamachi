@@ -207,6 +207,8 @@ function bridgeFor(
   const snapshot: ControllerSnapshot = {
     seq: 0,
     activeTaskId: null,
+    activeTaskIds: [],
+      scoutTaskIds: [],
     queue: [],
     tasks: [],
     runs: [],
@@ -275,6 +277,8 @@ describe("CascadeBridge", () => {
       getSnapshot: (): ControllerSnapshot => ({
         seq: 0,
         activeTaskId: null,
+        activeTaskIds: [],
+      scoutTaskIds: [],
         queue: [],
         tasks: [],
         runs: [],

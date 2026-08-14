@@ -4,7 +4,7 @@ import Foundation
 
 public enum MamachiProtocol {
     public static let envelopeVersion = 1
-    public static let schemaSHA256 = "c133572c8794bfc39d1afa15c1dee49114ad035e444c62ad12f26bb80e496273"
+    public static let schemaSHA256 = "f8f1a9802514964b6188df48f869f191925c9589985bbd333e67bed67eb10a7e"
     public static let commandSchemaJSON = #"""
 {
   "oneOf": [
@@ -63,6 +63,17 @@ public enum MamachiProtocol {
                 "type": "string"
               },
               "type": "array"
+            },
+            "delivery": {
+              "enum": [
+                "working_tree",
+                "commit",
+                "pull_request"
+              ]
+            },
+            "linkGroupId": {
+              "minLength": 1,
+              "type": "string"
             },
             "objective": {
               "minLength": 1,
@@ -206,6 +217,17 @@ public enum MamachiProtocol {
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "delivery": {
+                  "enum": [
+                    "working_tree",
+                    "commit",
+                    "pull_request"
+                  ]
+                },
+                "linkGroupId": {
+                  "minLength": 1,
+                  "type": "string"
                 },
                 "objective": {
                   "minLength": 1,
@@ -521,6 +543,79 @@ public enum MamachiProtocol {
         "payload"
       ],
       "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "actor": {
+          "enum": [
+            "user",
+            "voice",
+            "ui",
+            "vscode",
+            "coder"
+          ]
+        },
+        "expectedRevision": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "id": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "type": "string"
+        },
+        "payload": {
+          "additionalProperties": false,
+          "properties": {
+            "baseBranch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "body": {
+              "type": "string"
+            },
+            "draft": {
+              "type": "boolean"
+            },
+            "headBranch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "taskId": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "title": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "taskId",
+            "title",
+            "body",
+            "baseBranch",
+            "headBranch",
+            "draft"
+          ],
+          "type": "object"
+        },
+        "type": {
+          "const": "task.openPullRequest"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "actor",
+        "expectedRevision",
+        "payload"
+      ],
+      "type": "object"
     }
   ]
 }
@@ -758,6 +853,117 @@ public enum MamachiProtocol {
     ],
     "type": "object"
   },
+  "pullRequest.failed": {
+    "additionalProperties": false,
+    "properties": {
+      "confirmationId": {
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "error": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "provider": {
+        "const": "github"
+      }
+    },
+    "required": [
+      "confirmationId",
+      "error",
+      "provider"
+    ],
+    "type": "object"
+  },
+  "pullRequest.opened": {
+    "additionalProperties": false,
+    "properties": {
+      "baseBranch": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "confirmationId": {
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "draft": {
+        "type": "boolean"
+      },
+      "headBranch": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "provider": {
+        "const": "github"
+      },
+      "title": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "url": {
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "confirmationId",
+      "url",
+      "title",
+      "baseBranch",
+      "headBranch",
+      "draft",
+      "provider"
+    ],
+    "type": "object"
+  },
+  "pullRequest.requested": {
+    "additionalProperties": false,
+    "properties": {
+      "baseBranch": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "body": {
+        "type": "string"
+      },
+      "confirmationId": {
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+        "type": "string"
+      },
+      "draft": {
+        "type": "boolean"
+      },
+      "headBranch": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "provider": {
+        "const": "github"
+      },
+      "title": {
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "confirmationId",
+      "title",
+      "body",
+      "baseBranch",
+      "headBranch",
+      "draft",
+      "provider"
+    ],
+    "type": "object"
+  },
   "queue.reordered": {
     "additionalProperties": false,
     "properties": {
@@ -894,6 +1100,17 @@ public enum MamachiProtocol {
               "type": "string"
             },
             "type": "array"
+          },
+          "delivery": {
+            "enum": [
+              "working_tree",
+              "commit",
+              "pull_request"
+            ]
+          },
+          "linkGroupId": {
+            "minLength": 1,
+            "type": "string"
           },
           "objective": {
             "minLength": 1,
@@ -1105,6 +1322,17 @@ public enum MamachiProtocol {
             },
             "type": "array"
           },
+          "delivery": {
+            "enum": [
+              "working_tree",
+              "commit",
+              "pull_request"
+            ]
+          },
+          "linkGroupId": {
+            "minLength": 1,
+            "type": "string"
+          },
           "objective": {
             "minLength": 1,
             "type": "string"
@@ -1213,6 +1441,7 @@ public enum MamachiCommandType: String, Codable, CaseIterable, Sendable {
     case taskCancel = "task.cancel"
     case queueMove = "queue.move"
     case approvalResolve = "approval.resolve"
+    case taskOpenPullRequest = "task.openPullRequest"
 }
 
 public enum MamachiEventType: String, Codable, CaseIterable, Sendable {
@@ -1240,6 +1469,9 @@ public enum MamachiEventType: String, Codable, CaseIterable, Sendable {
     case approvalResolved = "approval.resolved"
     case approvalConsumed = "approval.consumed"
     case queueReordered = "queue.reordered"
+    case pullRequestRequested = "pullRequest.requested"
+    case pullRequestOpened = "pullRequest.opened"
+    case pullRequestFailed = "pullRequest.failed"
 }
 
 public indirect enum MamachiJSONValue: Codable, Equatable, Sendable {

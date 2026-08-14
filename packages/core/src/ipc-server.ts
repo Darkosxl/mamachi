@@ -25,6 +25,7 @@ import {
   type EditorContextError,
 } from "./editor-context-request.ts";
 import { MemoryStore, type MemoryFact, type MemoryScope } from "./memory-store.ts";
+import { WorkspaceRegistryStore } from "./workspace-registry-store.ts";
 import type { SensitiveFieldKey } from "./sensitive-field-codec.ts";
 
 interface ClientData {
@@ -40,6 +41,9 @@ interface RequestEnvelope {
     | "state.get"
     | "workspace.select"
     | "workspace.focus"
+    | "workspace.register"
+    | "workspace.unregister"
+    | "workspace.list"
     | "editor.state"
     | "context.capture"
     | "context.remove"
@@ -62,7 +66,11 @@ export interface DaemonHooks {
   onContextRemoved?: (id: string) => void;
   onEditorState?: (state: EditorDocumentState) => void;
   onSettingsUpdate?: (settings: RuntimeSettings) => void;
-  onVoiceConnect?: (keys: { apiKey?: string; elevenLabsApiKey?: string }) => void | Promise<void>;
+  onVoiceConnect?: (keys: {
+    apiKey?: string;
+    elevenLabsApiKey?: string;
+    xaiApiKey?: string;
+  }) => void | Promise<void>;
   onVoiceDisconnect?: () => void | Promise<void>;
   onVoiceEngagement?: (engaged: boolean, playback: RealtimePlaybackCursor | null) => void;
   onVoiceInterrupt?: (playback: RealtimePlaybackCursor | null) => void;
@@ -122,6 +130,9 @@ function parseRequest(input: unknown): RequestEnvelope {
     "state.get",
     "workspace.select",
     "workspace.focus",
+    "workspace.register",
+    "workspace.unregister",
+    "workspace.list",
     "editor.state",
     "context.capture",
     "context.remove",
@@ -154,6 +165,7 @@ export class MamachiIpcServer {
   readonly #artifacts: ArtifactStore;
   readonly #facts: FactProjector;
   readonly #memories: MemoryStore;
+  readonly #workspaces: WorkspaceRegistryStore;
   readonly #editorRequests: EditorContextRequestBroker;
   readonly #hooks: DaemonHooks;
   readonly #clients = new Set<ClientSocket>();
@@ -173,6 +185,8 @@ export class MamachiIpcServer {
     this.#artifacts = new ArtifactStore(databasePath, { encryptionKey: options.encryptionKey ?? null });
     this.#facts = new FactProjector(this.#artifacts);
     this.#memories = new MemoryStore(databasePath, options.encryptionKey ?? null);
+    this.#workspaces = new WorkspaceRegistryStore(databasePath);
+    this.#workspaces.focus(this.#workspace);
     this.#editorRequests = new EditorContextRequestBroker(options.editorContextTimeoutMs);
     this.#controller = new TaskController(this.#store, {
       validateEvidence: (taskId, runId, evidenceIds) =>
@@ -215,6 +229,30 @@ export class MamachiIpcServer {
 
   get workspace(): string {
     return this.#workspace;
+  }
+
+  get availableWorkspaces(): readonly string[] {
+    return this.#workspaces.paths();
+  }
+
+  registerWorkspace(path: string, label: string | null = null): string {
+    const entry = this.#workspaces.register(path, label);
+    this.emit("workspace.registryChanged", {
+      availableWorkspaces: this.#workspaces.paths(),
+    });
+    return entry.path;
+  }
+
+  unregisterWorkspace(path: string): string {
+    const resolved = realpathSync(path);
+    if (resolved === this.#workspace) {
+      throw new Error("Cannot unregister the focused workspace");
+    }
+    this.#workspaces.unregister(resolved);
+    this.emit("workspace.registryChanged", {
+      availableWorkspaces: this.#workspaces.paths(),
+    });
+    return resolved;
   }
 
   emit(type: string, payload: unknown): void {
@@ -323,22 +361,38 @@ export class MamachiIpcServer {
   async executeCommand(input: unknown): Promise<ActionResult> {
     const command = parseCommand(input);
     if (command.type === "task.submit") {
-      if (command.payload.repositoryId !== this.#workspace) {
+      let repositoryPath: string;
+      try {
+        repositoryPath = realpathSync(command.payload.repositoryId);
+      } catch {
         return {
           status: "rejected",
           code: "workspace_mismatch",
-          explanation: "The task repository does not match the selected workspace",
+          explanation: "The task repository path could not be resolved",
+        };
+      }
+      if (!this.#workspaces.isRegistered(repositoryPath)) {
+        return {
+          status: "rejected",
+          code: "workspace_mismatch",
+          explanation: "The task repository is not in the registered workspace list",
         };
       }
       const attachments = this.#artifacts.get(command.payload.attachmentIds);
       if (
         attachments.length !== command.payload.attachmentIds.length ||
-        attachments.some((artifact) => artifact.workspace !== command.payload.repositoryId)
+        attachments.some((artifact) => {
+          try {
+            return realpathSync(artifact.workspace) !== repositoryPath;
+          } catch {
+            return true;
+          }
+        })
       ) {
         return {
           status: "rejected",
           code: "attachment_mismatch",
-          explanation: "Every task attachment must exist and belong to the selected workspace",
+          explanation: "Every task attachment must exist and belong to the task repository",
         };
       }
     }
@@ -444,6 +498,7 @@ export class MamachiIpcServer {
     this.#store.close();
     this.#artifacts.close();
     this.#memories.close();
+    this.#workspaces.close();
   }
 
   #handleUpgrade(request: Request, server: Server<ClientData>): Response | undefined {
@@ -493,6 +548,7 @@ export class MamachiIpcServer {
           : [];
         return {
           workspace: this.#workspace,
+          availableWorkspaces: this.#workspaces.paths(),
           snapshot,
           facts: this.#facts.project(snapshot),
           events,
@@ -510,9 +566,59 @@ export class MamachiIpcServer {
         }
         const path = realpathSync(request.payload["path"]);
         if (!statSync(path).isDirectory()) throw new Error("Selected workspace is not a directory");
+        this.#workspaces.focus(path);
         this.#workspace = path;
-        this.emit("workspace.changed", { path, source: request.type === "workspace.focus" ? "vscode" : "user" });
-        return { path };
+        this.emit("workspace.changed", {
+          path,
+          source: request.type === "workspace.focus" ? "vscode" : "user",
+          availableWorkspaces: this.#workspaces.paths(),
+        });
+        return { path, availableWorkspaces: this.#workspaces.paths() };
+      }
+      case "workspace.register": {
+        if (
+          !isObject(request.payload) ||
+          !hasOnlyKeys(request.payload, ["path", "label"]) ||
+          typeof request.payload["path"] !== "string" ||
+          (request.payload["label"] !== undefined &&
+            request.payload["label"] !== null &&
+            typeof request.payload["label"] !== "string")
+        ) {
+          throw new Error("workspace.register requires path and optional label");
+        }
+        const entry = this.#workspaces.register(
+          request.payload["path"],
+          typeof request.payload["label"] === "string" ? request.payload["label"] : null,
+        );
+        this.emit("workspace.registryChanged", {
+          availableWorkspaces: this.#workspaces.paths(),
+        });
+        return { path: entry.path, availableWorkspaces: this.#workspaces.paths() };
+      }
+      case "workspace.unregister": {
+        if (
+          !isObject(request.payload) ||
+          !hasOnlyKeys(request.payload, ["path"]) ||
+          typeof request.payload["path"] !== "string"
+        ) {
+          throw new Error("workspace.unregister requires one path string");
+        }
+        const path = realpathSync(request.payload["path"]);
+        if (path === this.#workspace) {
+          throw new Error("Cannot unregister the focused workspace");
+        }
+        this.#workspaces.unregister(path);
+        this.emit("workspace.registryChanged", {
+          availableWorkspaces: this.#workspaces.paths(),
+        });
+        return { path, availableWorkspaces: this.#workspaces.paths() };
+      }
+      case "workspace.list": {
+        this.#assertEmptyPayload(request.payload);
+        return {
+          workspace: this.#workspace,
+          availableWorkspaces: this.#workspaces.list(),
+        };
       }
       case "editor.state": {
         if (
@@ -573,7 +679,10 @@ export class MamachiIpcServer {
         return settings;
       }
       case "voice.connect": {
-        if (!isObject(request.payload) || !hasOnlyKeys(request.payload, ["apiKey", "elevenLabsApiKey"])) {
+        if (
+          !isObject(request.payload) ||
+          !hasOnlyKeys(request.payload, ["apiKey", "elevenLabsApiKey", "xaiApiKey"])
+        ) {
           throw new Error("voice.connect payload is invalid");
         }
         const apiKey = request.payload["apiKey"];
@@ -587,9 +696,14 @@ export class MamachiIpcServer {
         ) {
           throw new Error("voice.connect elevenLabsApiKey must be a non-empty string");
         }
+        const xaiApiKey = request.payload["xaiApiKey"];
+        if (xaiApiKey !== undefined && (typeof xaiApiKey !== "string" || xaiApiKey.length === 0)) {
+          throw new Error("voice.connect xaiApiKey must be a non-empty string");
+        }
         await this.#hooks.onVoiceConnect?.({
           ...(typeof apiKey === "string" ? { apiKey } : {}),
           ...(typeof elevenLabsApiKey === "string" ? { elevenLabsApiKey } : {}),
+          ...(typeof xaiApiKey === "string" ? { xaiApiKey } : {}),
         });
         return { connected: true };
       }

@@ -140,7 +140,7 @@ class Harness {
     const request = socket.request("state.get");
     socket.respond(request, {
       workspace: "/workspace",
-      snapshot: { seq, activeTaskId: null, queue: [], tasks: [], runs: [], confirmations: [] },
+      snapshot: { seq, activeTaskId: null, activeTaskIds: [], queue: [], tasks: [], runs: [], confirmations: [] },
       facts: {},
       events,
       reset: false,

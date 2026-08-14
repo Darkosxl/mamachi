@@ -81,6 +81,11 @@ final class AppModelControlTests: XCTestCase {
         XCTAssertEqual(model.voiceEngine, .cascade)
         XCTAssertEqual(defaults.string(forKey: "voiceEngine"), "cascade")
         XCTAssertEqual(AppModel().voiceEngine, .cascade)
+
+        model.setVoiceEngine(.grok)
+        XCTAssertEqual(model.voiceEngine, .grok)
+        XCTAssertEqual(defaults.string(forKey: "voiceEngine"), "grok")
+        XCTAssertEqual(AppModel().voiceEngine, .grok)
     }
 
     func testOMPLoginDetectionAcceptsUsageAndNonUsageAccounts() {

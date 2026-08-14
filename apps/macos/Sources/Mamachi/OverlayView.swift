@@ -160,11 +160,26 @@ struct OverlayView: View {
         .onExitCommand { model.drawerExpanded = false }
     }
 
-    /// Repository grounding + coding status, always visible while expanded.
+    /// Repository grounding + parallel lane strip, always visible while expanded.
     private var workspaceStatusRow: some View {
         HStack(spacing: 8) {
             RepositoryChip(workspace: model.workspace)
-            CodingStatusChip(task: model.activeTask, queueCount: model.queue.count)
+            if model.liveLaneTasks.isEmpty {
+                CodingStatusChip(task: nil, queueCount: model.queue.count)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(model.liveLaneTasks) { task in
+                            LaneStatusChip(task: task)
+                        }
+                        if model.queue.count > 0 {
+                            Text("+\(model.queue.count)")
+                                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
             Spacer(minLength: 0)
         }
     }
@@ -431,9 +446,13 @@ struct OverlayView: View {
     private func approvalCard(_ confirmation: ConfirmationViewState) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 7) {
-                Image(systemName: "lock.shield.fill")
+                Image(systemName: confirmation.toolName == "open_pull_request"
+                    ? "arrow.triangle.pull"
+                    : "lock.shield.fill")
                     .foregroundStyle(.orange)
-                Text("Permission required")
+                Text(confirmation.toolName == "open_pull_request"
+                    ? "Pull request approval"
+                    : "Permission required")
                     .font(.system(size: 11, weight: .semibold))
                 Spacer()
                 Text(confirmation.category.replacingOccurrences(of: "_", with: " ").uppercased())

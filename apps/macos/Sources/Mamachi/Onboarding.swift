@@ -19,7 +19,7 @@ enum OnboardingStep: Int, CaseIterable {
         case .notifications: "Notifications"
         case .accessibility: "Accessibility"
         case .vscode: "VS Code integration"
-        case .realtimeCredential: "OpenAI Realtime"
+        case .realtimeCredential: "Voice credentials"
         case .codingAgent: "Coding agent"
         }
     }
@@ -34,6 +34,7 @@ final class OnboardingModel: ObservableObject {
     @Published var statusMessage = ""
     @Published var realtimeKey = ""
     @Published var elevenLabsKey = ""
+    @Published var xaiKey = ""
     @Published var selectedVoiceEngine: VoiceEngine
     @Published var codingCredential = ""
     @Published var codingProvider: CodingProvider = .anthropic
@@ -149,33 +150,51 @@ final class OnboardingModel: ObservableObject {
         }
     }
 
-    /// Whether the realtime-credential step can complete: the OpenAI key is
-    /// required for both engines (GPT-5.5 uses it); the cascade additionally
-    /// requires an ElevenLabs key.
+    /// Whether the voice-credential step can complete for the selected engine.
     var canSaveRealtimeCredential: Bool {
-        guard !realtimeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        guard selectedVoiceEngine == .cascade else { return true }
-        return !elevenLabsKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        switch selectedVoiceEngine {
+        case .grok:
+            return !xaiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .cascade:
+            return !realtimeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !elevenLabsKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .realtime:
+            return !realtimeKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     func saveRealtimeCredential() {
-        let value = realtimeKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
-        let elevenLabsValue = elevenLabsKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if selectedVoiceEngine == .cascade && elevenLabsValue.isEmpty { return }
         do {
-            try keychain.saveAPIKey(value)
-            appModel.hasAPIKey = true
-            if selectedVoiceEngine == .cascade {
+            switch selectedVoiceEngine {
+            case .grok:
+                let value = xaiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { return }
+                appModel.saveXaiKey(value)
+                guard appModel.hasXaiKey else {
+                    statusMessage = appModel.errorMessage ?? "The xAI key could not be saved."
+                    return
+                }
+            case .cascade:
+                let value = realtimeKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let elevenLabsValue = elevenLabsKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty, !elevenLabsValue.isEmpty else { return }
+                try keychain.saveAPIKey(value)
+                appModel.hasAPIKey = true
                 appModel.saveElevenLabsKey(elevenLabsValue)
                 guard appModel.hasElevenLabsKey else {
                     statusMessage = appModel.errorMessage ?? "The ElevenLabs key could not be saved."
                     return
                 }
+            case .realtime:
+                let value = realtimeKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else { return }
+                try keychain.saveAPIKey(value)
+                appModel.hasAPIKey = true
             }
             appModel.setVoiceEngine(selectedVoiceEngine)
             realtimeKey = ""
             elevenLabsKey = ""
+            xaiKey = ""
             advance()
         } catch {
             statusMessage = error.localizedDescription
@@ -350,12 +369,17 @@ struct OnboardingView: View {
             Text(onboarding.selectedVoiceEngine.detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text("An OpenAI key is required for both engines. Keys are saved only in your macOS Keychain and sent directly to each provider.")
-            SecureField("OpenAI API key", text: $onboarding.realtimeKey)
-                .textContentType(.password)
-            if onboarding.selectedVoiceEngine == .cascade {
-                SecureField("ElevenLabs API key", text: $onboarding.elevenLabsKey)
+            Text("Keys are saved only in your macOS Keychain and sent directly to each provider.")
+            if onboarding.selectedVoiceEngine == .grok {
+                SecureField("xAI API key", text: $onboarding.xaiKey)
                     .textContentType(.password)
+            } else {
+                SecureField("OpenAI API key", text: $onboarding.realtimeKey)
+                    .textContentType(.password)
+                if onboarding.selectedVoiceEngine == .cascade {
+                    SecureField("ElevenLabs API key", text: $onboarding.elevenLabsKey)
+                        .textContentType(.password)
+                }
             }
             HStack {
                 Spacer()

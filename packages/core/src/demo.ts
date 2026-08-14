@@ -107,6 +107,7 @@ console.log(
     {
       sequence: snapshot.seq,
       activeTaskId: snapshot.activeTaskId,
+      activeTaskIds: [],
       queue: snapshot.queue,
       tasks: snapshot.tasks.map((task) => ({
         id: task.id,
