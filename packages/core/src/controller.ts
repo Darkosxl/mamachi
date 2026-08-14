@@ -10,6 +10,8 @@ import {
 } from "@mamachi/protocol";
 import {
   applyEvent,
+  holdsLane,
+  isReadOnlyTask,
   replayEvents,
   snapshotState,
   type ControllerSnapshot,
@@ -17,13 +19,18 @@ import {
   type TaskRecord,
 } from "./domain.ts";
 import { EventStore, type CommandDecision } from "./event-store.ts";
-import { assessToolCall, type ToolPolicyAssessment } from "./policy.ts";
+import { assessToolCall, type ToolPolicyAssessment, type ToolPolicyContext } from "./policy.ts";
 import type {
   CompletionEvidenceValidation,
   EvidenceArtifact,
 } from "./artifact-store.ts";
 
-export type ToolPolicyAssessor = (toolName: string, input: unknown, repository: string) => ToolPolicyAssessment;
+export type ToolPolicyAssessor = (
+  toolName: string,
+  input: unknown,
+  repository: string,
+  context?: ToolPolicyContext,
+) => ToolPolicyAssessment;
 export type CompletionEvidenceValidator = (
   taskId: string,
   runId: string,
@@ -35,7 +42,19 @@ export interface ControllerOptions {
   now?: () => string;
   assessTool?: ToolPolicyAssessor;
   validateEvidence?: CompletionEvidenceValidator;
+  /// Most agents allowed to run at once, across all repositories. Lanes already
+  /// stop two agents sharing a checkout; this bounds total load, because each
+  /// live agent is another coding process and another provider stream on one
+  /// account. Registering twenty repositories should not start twenty agents.
+  maxConcurrentAgents?: number;
+  /// Read-only lookups running alongside the mutating agents. Separate from
+  /// `maxConcurrentAgents` so answering a question can never be blocked by the
+  /// coding work it is being asked about, while still bounding total processes.
+  maxConcurrentReadOnlyAgents?: number;
 }
+
+export const defaultMaxConcurrentAgents = 3;
+export const defaultMaxConcurrentReadOnlyAgents = 2;
 
 export class TaskController {
   readonly #store: EventStore;
@@ -43,6 +62,8 @@ export class TaskController {
   readonly #now: () => string;
   readonly #assessTool: ToolPolicyAssessor;
   readonly #validateEvidence: CompletionEvidenceValidator;
+  readonly #maxConcurrentAgents: number;
+  readonly #maxConcurrentReadOnlyAgents: number;
   #state: ControllerState;
 
   constructor(store: EventStore, options: ControllerOptions = {}) {
@@ -50,6 +71,11 @@ export class TaskController {
     this.#createId = options.createId ?? (() => Bun.randomUUIDv7());
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#assessTool = options.assessTool ?? assessToolCall;
+    this.#maxConcurrentAgents = Math.max(1, options.maxConcurrentAgents ?? defaultMaxConcurrentAgents);
+    this.#maxConcurrentReadOnlyAgents = Math.max(
+      1,
+      options.maxConcurrentReadOnlyAgents ?? defaultMaxConcurrentReadOnlyAgents,
+    );
     this.#validateEvidence =
       options.validateEvidence ??
       (() => ({
@@ -102,7 +128,12 @@ export class TaskController {
           task,
           task.activeRunId,
         );
-        return this.#accept([event], task.id);
+        // The paused agent keeps its lane but releases its budget, so queued work
+        // elsewhere can start now rather than waiting for an unrelated finish.
+        return this.#accept(
+          [event, ...this.#admitQueuedEvents(signalId, this.#state.queue, { releasingRuns: [task.id] })],
+          task.id,
+        );
       },
     );
 
@@ -123,7 +154,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.state !== "running" || !task.activeRunId) {
+        if (!holdsLane(this.#state, task) || task.state !== "running" || !task.activeRunId) {
           return this.#reject("invalid_state", `Task ${taskId} is not running`);
         }
         const duplicateOpenQuestion = [...this.#state.questions.values()].some(
@@ -145,7 +176,10 @@ export class TaskController {
           task.activeRunId,
           "coder",
         );
-        return this.#accept([event], task.id);
+        return this.#accept(
+          [event, ...this.#admitQueuedEvents(questionId, this.#state.queue, { releasingRuns: [task.id] })],
+          task.id,
+        );
       },
     );
     for (const event of execution.events) applyEvent(this.#state, event);
@@ -172,7 +206,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.activeRunId !== runId) {
+        if (!holdsLane(this.#state, task) || task.activeRunId !== runId) {
           return this.#reject("stale_run", `Run ${runId} is not active for task ${taskId}`);
         }
         const event = this.#event(
@@ -193,7 +227,9 @@ export class TaskController {
   authorizeToolCall(signalId: string, taskId: string, toolName: string, input: unknown): ActionResult {
     const task = this.#state.tasks.get(taskId);
     if (!task) return { status: "rejected", code: "task_not_found", explanation: `Task ${taskId} does not exist` };
-    const assessment = this.#assessTool(toolName, input, task.repositoryId);
+    const assessment = this.#assessTool(toolName, input, task.repositoryId, {
+      readOnly: isReadOnlyTask(task),
+    });
     const policyEventPayload = {
       category: assessment.category,
       summary: assessment.summary,
@@ -212,7 +248,7 @@ export class TaskController {
       () => {
         const current = this.#state.tasks.get(taskId);
         if (!current) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (current.id !== this.#state.activeTaskId || current.state !== "running" || !current.activeRunId) {
+        if (!holdsLane(this.#state, current) || current.state !== "running" || !current.activeRunId) {
           return this.#reject("invalid_state", `Task ${taskId} is not running`);
         }
 
@@ -324,7 +360,12 @@ export class TaskController {
         );
         return {
           result: { status: "confirmation_required", confirmationId, summary: assessment.summary },
-          events: [policyEvent, requested, awaiting],
+          events: [
+            policyEvent,
+            requested,
+            awaiting,
+            ...this.#admitQueuedEvents(signalId, this.#state.queue, { releasingRuns: [current.id] }),
+          ],
         };
       },
     );
@@ -345,7 +386,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || task.activeRunId !== artifact.runId) {
+        if (!holdsLane(this.#state, task) || task.activeRunId !== artifact.runId) {
           return this.#reject("stale_run", `Artifact ${artifact.id} does not belong to the active task run`);
         }
         const event = this.#event(
@@ -390,7 +431,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || !task.activeRunId || task.state !== "running") {
+        if (!holdsLane(this.#state, task) || !task.activeRunId || task.state !== "running") {
           return this.#reject("stale_run", `Task ${taskId} has no running slot for a workspace conflict`);
         }
         const runId = task.activeRunId;
@@ -410,7 +451,10 @@ export class TaskController {
           task,
           runId,
         );
-        return this.#accept([conflict, awaiting], task.id);
+        return this.#accept(
+          [conflict, awaiting, ...this.#admitQueuedEvents(signalId, this.#state.queue, { releasingRuns: [task.id] })],
+          task.id,
+        );
       },
     );
     for (const event of execution.events) applyEvent(this.#state, event);
@@ -436,45 +480,59 @@ export class TaskController {
         createdAt: this.#now(),
       },
       () => {
-        const taskId = this.#state.activeTaskId;
-        if (!taskId) return this.#reject("nothing_to_recover", "No task owns the active slot");
-        const task = this.#requiredTask(taskId);
-        if (!(task.state === "running" || task.state === "pause_requested") || !task.activeRunId) {
-          return this.#reject("nothing_to_recover", `Task ${taskId} is already ${task.state}`);
+        // Every lane can hold an unfinished run, so recovery is per-lane:
+        // interrupt each one, record its boundary, and leave it paused.
+        const recoverable = [...this.#state.lanes.values()]
+          .map((taskId) => this.#requiredTask(taskId))
+          .filter(
+            (task) =>
+              (task.state === "running" || task.state === "pause_requested") && task.activeRunId !== null,
+          );
+        if (recoverable.length === 0) {
+          return this.#reject("nothing_to_recover", "No lane holds an unfinished run");
         }
 
-        const runId = task.activeRunId;
-        const interrupted = this.#event(
-          "run.interrupted",
-          { runId, reason: "daemon restarted with an unfinished run" },
-          recoveryId,
-          task,
-          runId,
-        );
-        const recoveryBoundary = task.codingSession
-          ? this.#event(
-              "coder.recoveryBoundary",
-              {
-                sessionId: task.codingSession.id,
-                runId,
-                reason: "Daemon recovery stopped at an unknown in-flight tool boundary; no tool call was replayed",
-                unknownToolCall: true,
-              },
+        const events: NewDomainEvent[] = [];
+        for (const task of recoverable) {
+          const runId = task.activeRunId as string;
+          events.push(
+            this.#event(
+              "run.interrupted",
+              { runId, reason: "daemon restarted with an unfinished run" },
               recoveryId,
               task,
               runId,
-              "coder",
-            )
-          : null;
-        const paused = this.#event(
-          "task.paused",
-          { runId, reason: "recovery requires explicit resume" },
-          recoveryId,
-          task,
-          runId,
-        );
-        if (recoveryBoundary) return this.#accept([interrupted, recoveryBoundary, paused], task.id);
-        return this.#accept([interrupted, paused], task.id);
+            ),
+          );
+          if (task.codingSession) {
+            events.push(
+              this.#event(
+                "coder.recoveryBoundary",
+                {
+                  sessionId: task.codingSession.id,
+                  runId,
+                  reason:
+                    "Daemon recovery stopped at an unknown in-flight tool boundary; no tool call was replayed",
+                  unknownToolCall: true,
+                },
+                recoveryId,
+                task,
+                runId,
+                "coder",
+              ),
+            );
+          }
+          events.push(
+            this.#event(
+              "task.paused",
+              { runId, reason: "recovery requires explicit resume" },
+              recoveryId,
+              task,
+              runId,
+            ),
+          );
+        }
+        return this.#accept(events, recoverable[0]?.id);
       },
     );
 
@@ -532,17 +590,21 @@ export class TaskController {
       { id: taskId, repositoryId: spec.repositoryId },
     );
     const events: NewDomainEvent[] = [created, enqueued];
-
-    if (!this.#state.activeTaskId) {
-      events.push(
-        this.#event(
-          "task.started",
-          { runId: this.#createId(), revision: 1 },
-          command.id,
-          { id: taskId, repositoryId: spec.repositoryId },
-        ),
-      );
-    }
+    // The new task starts immediately when its repository's lane is free.
+    // Other repositories keep running untouched, which is what makes
+    // simultaneous multi-repository work possible.
+    const pendingQueue = [...this.#state.queue];
+    pendingQueue.splice(
+      Math.min(enqueued.payload.position, pendingQueue.length),
+      0,
+      taskId,
+    );
+    events.push(
+      ...this.#admitQueuedEvents(command.id, pendingQueue, {
+        extraTasks: { [taskId]: spec.repositoryId },
+        ...(spec.mode === "read_only" ? { extraReadOnly: new Set([taskId]) } : {}),
+      }),
+    );
 
     return this.#accept(events, taskId);
   }
@@ -552,7 +614,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (task.id !== this.#state.activeTaskId || task.state !== "running") {
+    if (!holdsLane(this.#state, task) || task.state !== "running") {
       return this.#reject("invalid_state", `Task ${task.id} is not the running task`);
     }
 
@@ -571,7 +633,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (!(task.state === "paused" || task.state === "awaiting_user") || task.id !== this.#state.activeTaskId) {
+    if (!(task.state === "paused" || task.state === "awaiting_user") || !holdsLane(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} must be paused or awaiting input before revision`);
     }
     if (command.payload.spec.repositoryId !== task.repositoryId) {
@@ -597,7 +659,7 @@ export class TaskController {
     if (!task) return this.#reject("task_not_found", `Task ${command.payload.taskId} does not exist`);
     const revisionConflict = this.#checkRevision(task, command.expectedRevision);
     if (revisionConflict) return revisionConflict;
-    if (!(task.state === "paused" || task.state === "awaiting_user") || task.id !== this.#state.activeTaskId) {
+    if (!(task.state === "paused" || task.state === "awaiting_user") || !holdsLane(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} does not own a resumable active slot`);
     }
 
@@ -660,7 +722,7 @@ export class TaskController {
       question.state !== "open" ||
       question.taskRevision !== task.revision ||
       task.state !== "awaiting_user" ||
-      task.id !== this.#state.activeTaskId
+      !holdsLane(this.#state, task)
     ) {
       return this.#reject("stale_question", "This question is stale or was already answered");
     }
@@ -698,7 +760,7 @@ export class TaskController {
       return this.#reject("terminal_task", `Task ${task.id} is already ${task.state}`);
     }
 
-    const wasActive = task.id === this.#state.activeTaskId;
+    const heldLane = holdsLane(this.#state, task);
     const events: NewDomainEvent[] = [
       this.#event(
         "task.cancelled",
@@ -708,9 +770,14 @@ export class TaskController {
         task.activeRunId ?? undefined,
       ),
     ];
-    if (wasActive) {
-      const startNext = this.#startNextEvent(command.id);
-      if (startNext) events.push(startNext);
+    if (heldLane) {
+      events.push(
+        ...this.#admitQueuedEvents(
+          command.id,
+          this.#state.queue.filter((queuedId) => queuedId !== task.id),
+          { freeing: [task.repositoryId], releasingRuns: [task.id] },
+        ),
+      );
     }
     return this.#accept(events, task.id);
   }
@@ -754,7 +821,7 @@ export class TaskController {
     if (confirmation.taskRevision !== task.revision || confirmation.state !== "pending") {
       return this.#reject("stale_confirmation", "This confirmation is stale or was already resolved");
     }
-    if (task.state !== "awaiting_user" || task.id !== this.#state.activeTaskId) {
+    if (task.state !== "awaiting_user" || !holdsLane(this.#state, task)) {
       return this.#reject("invalid_state", `Task ${task.id} is not awaiting this approval`);
     }
 
@@ -787,7 +854,10 @@ export class TaskController {
       task,
       lastRunId,
     );
-    return this.#accept([resolved, paused], task.id);
+    return this.#accept(
+      [resolved, paused, ...this.#admitQueuedEvents(command.id, this.#state.queue, { releasingRuns: [task.id] })],
+      task.id,
+    );
   }
 
   #finishTask(
@@ -809,7 +879,7 @@ export class TaskController {
       () => {
         const task = this.#state.tasks.get(taskId);
         if (!task) return this.#reject("task_not_found", `Task ${taskId} does not exist`);
-        if (task.id !== this.#state.activeTaskId || !task.activeRunId) {
+        if (!holdsLane(this.#state, task) || !task.activeRunId) {
           return this.#reject("invalid_state", `Task ${task.id} has no active run`);
         }
         if (!(task.state === "running" || task.state === "pause_requested")) {
@@ -832,8 +902,15 @@ export class TaskController {
           if (!validation.valid) return this.#reject("verification_incomplete", validation.explanation);
         }
         const events: NewDomainEvent[] = [finished];
-        const startNext = this.#startNextEvent(signalId);
-        if (startNext) events.push(startNext);
+        events.push(
+          // `freeing` releases a mutating lane; `releasingRuns` also discounts the
+          // finishing task's run, which is what frees a read-only slot since a
+          // read-only task holds no lane to free.
+          ...this.#admitQueuedEvents(signalId, this.#state.queue, {
+            freeing: [task.repositoryId],
+            releasingRuns: [task.id],
+          }),
+        );
         return this.#accept(events, task.id);
       },
     );
@@ -842,18 +919,80 @@ export class TaskController {
     return execution.result;
   }
 
-  #startNextEvent(correlationId: string): NewDomainEvent<"task.started"> | null {
-    const nextTaskId = this.#state.queue[0];
-    if (!nextTaskId) return null;
-    const nextTask = this.#requiredTask(nextTaskId);
-    const runId = this.#createId();
-    return this.#event(
-      "task.started",
-      { runId, revision: nextTask.revision },
-      correlationId,
-      nextTask,
-      runId,
-    );
+  /// Starts every queued task whose repository lane is free, in queue order.
+  ///
+  /// Lane occupancy is simulated locally because these events are computed
+  /// before any of them is applied: `freeing` lanes are about to be released by
+  /// earlier events in the same decision, and `extraTasks` covers a task that
+  /// is being created by this same decision and so is not in `#state` yet.
+  #admitQueuedEvents(
+    correlationId: string,
+    queue: readonly string[],
+    options: {
+      /// Tasks created by this same decision, absent from `#state`.
+      extraTasks?: Readonly<Record<string, string>>;
+      /// Of those, the ids that are read-only.
+      extraReadOnly?: ReadonlySet<string>;
+      /// Repositories whose lane is released by earlier events in this decision.
+      freeing?: readonly string[];
+      /// Tasks whose run ends in this decision — they keep their lane but stop
+      /// consuming budget, so their `activeRunId` must be ignored.
+      releasingRuns?: readonly string[];
+    } = {},
+  ): NewDomainEvent<"task.started">[] {
+    const extraTasks = options.extraTasks ?? {};
+    const extraReadOnly = options.extraReadOnly ?? new Set<string>();
+    const freeing = options.freeing ?? [];
+    const releasingRuns = new Set(options.releasingRuns ?? []);
+    const occupied = new Map(this.#state.lanes);
+    for (const repositoryId of freeing) occupied.delete(repositoryId);
+
+    // The budget counts agents with a *live run*. Paused and awaiting-user tasks
+    // still hold their lane, but their process is gone, so they must not consume
+    // budget — otherwise a few tasks parked on approval cards would stall the
+    // queue behind them.
+    let liveAgents = 0;
+    for (const taskId of occupied.values()) {
+      if (releasingRuns.has(taskId)) continue;
+      if (this.#state.tasks.get(taskId)?.activeRunId) liveAgents += 1;
+    }
+    let liveReadOnly = 0;
+    for (const taskId of this.#state.readOnlyRuns) {
+      if (!releasingRuns.has(taskId) && this.#state.tasks.get(taskId)?.activeRunId) liveReadOnly += 1;
+    }
+
+    const events: NewDomainEvent<"task.started">[] = [];
+    for (const queuedTaskId of queue) {
+      const known = this.#state.tasks.get(queuedTaskId);
+      const repositoryId = known?.repositoryId ?? extraTasks[queuedTaskId];
+      if (!repositoryId) continue;
+      // A read-only lookup claims no lane, so it starts beside whatever agent is
+      // already working in that repository — that is the whole point of the mode.
+      const readOnly = known ? isReadOnlyTask(known) : extraReadOnly.has(queuedTaskId);
+      if (readOnly) {
+        if (liveReadOnly >= this.#maxConcurrentReadOnlyAgents) continue;
+      } else {
+        if (liveAgents >= this.#maxConcurrentAgents) continue;
+        if (occupied.has(repositoryId)) continue;
+      }
+      const runId = this.#createId();
+      events.push(
+        this.#event(
+          "task.started",
+          { runId, revision: known?.revision ?? 1 },
+          correlationId,
+          { id: queuedTaskId, repositoryId },
+          runId,
+        ),
+      );
+      if (readOnly) {
+        liveReadOnly += 1;
+      } else {
+        occupied.set(repositoryId, queuedTaskId);
+        liveAgents += 1;
+      }
+    }
+    return events;
   }
 
   #requiredTask(taskId: string): TaskRecord {

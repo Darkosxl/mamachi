@@ -1,5 +1,6 @@
 import type { ArtifactStore, ObserverInterpretation } from "./artifact-store.ts";
 import type { ControllerSnapshot, TaskRecord } from "./domain.ts";
+import { extractPullRequestUrlsDeep } from "./pull-request.ts";
 
 export type TaskPhase =
   | "queued"
@@ -32,6 +33,9 @@ export interface TaskFacts {
   implementationState: ImplementationState;
   verificationState: VerificationState;
   changedFiles: string[];
+  /// Pull requests this task actually opened, recovered from recorded evidence
+  /// rather than from a model claiming one exists.
+  pullRequests: string[];
   verificationSummaries: string[];
   recentActivity: FactActivity[];
   evidenceIds: string[];
@@ -42,7 +46,10 @@ export interface TaskFacts {
 
 export interface FactSnapshot {
   seq: number;
+  /// The most recently started active task, kept for single-repository clients.
   activeTask: TaskFacts | null;
+  /// One entry per repository lane currently running work, oldest claim first.
+  activeTasks: TaskFacts[];
   tasks: TaskFacts[];
 }
 
@@ -55,9 +62,20 @@ export class FactProjector {
 
   project(snapshot: ControllerSnapshot): FactSnapshot {
     const tasks = snapshot.tasks.map((task) => this.projectTask(task, snapshot.seq));
+    // Lane holders first, then read-only lookups running beside them: both are
+    // live agents from a client's point of view.
+    const activeIds = [
+      ...(snapshot.lanes ?? []).map((lane) => lane.taskId),
+      ...(snapshot.readOnlyRuns ?? []),
+    ];
+    const activeTasks = activeIds.flatMap((taskId) => {
+      const facts = tasks.find((candidate) => candidate.taskId === taskId);
+      return facts ? [facts] : [];
+    });
     return {
       seq: snapshot.seq,
       activeTask: tasks.find((facts) => facts.taskId === snapshot.activeTaskId) ?? null,
+      activeTasks,
       tasks,
     };
   }
@@ -78,6 +96,15 @@ export class FactProjector {
       })
       .filter((path, index, paths) => paths.indexOf(path) === index);
     const latestEvidence = evidence.at(-1);
+    // `gh pr create` prints the URL, which reaches evidence through the tool
+    // result and the run summary.
+    const pullRequests = [
+      ...evidence.flatMap((artifact) => [
+        ...extractPullRequestUrlsDeep(artifact.payload),
+        ...extractPullRequestUrlsDeep(artifact.summary),
+      ]),
+      ...extractPullRequestUrlsDeep(task.terminalSummary),
+    ].filter((url, index, urls) => urls.indexOf(url) === index);
     const implementationState: ImplementationState =
       task.state === "completed"
         ? "complete"
@@ -118,6 +145,7 @@ export class FactProjector {
       implementationState,
       verificationState,
       changedFiles,
+      pullRequests,
       verificationSummaries: verificationAfterChange.slice(-5).map((artifact) => artifact.summary),
       recentActivity: evidence.slice(-8).map((artifact) => ({
         artifactId: artifact.id,

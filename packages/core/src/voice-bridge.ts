@@ -14,8 +14,21 @@ import type { VoiceBrief } from "./voice-brief-store.ts";
 /// Which voice pipeline serves the session. `realtime` is the existing
 /// OpenAI speech-to-speech bridge; `cascade` is STT (ElevenLabs Scribe v2
 /// Realtime) → LLM (GPT-5.5, Responses API) → TTS (ElevenLabs Flash v2.5).
-export const voiceEngines = ["realtime", "cascade"] as const;
+/// `realtime` is OpenAI speech-to-speech; `cascade` is STT (ElevenLabs Scribe
+/// v2 Realtime) -> LLM (GPT-5.5, Responses API) -> TTS (ElevenLabs Flash v2.5);
+/// `grok` is xAI's Grok Voice Agent, which speaks OpenAI's Realtime protocol and
+/// so reuses the same bridge against a different endpoint, model and key.
+export const voiceEngines = ["realtime", "cascade", "grok"] as const;
 export type VoiceEngine = (typeof voiceEngines)[number];
+
+/// Grok Voice Agent defaults. The endpoint is OpenAI-Realtime compatible; the
+/// documented divergence is that cumulative input transcripts arrive as
+/// `...input_audio_transcription.updated` instead of `.delta`, which
+/// `RealtimeBridge` handles when `cumulativeInputTranscripts` is set.
+export const grokRealtimeEndpoint = "wss://api.x.ai/v1/realtime";
+export const defaultGrokModel = "grok-voice-latest";
+export const defaultGrokVoice = "ara";
+export const grokVoices = ["ara", "rex", "sal", "eve", "leo"] as const;
 
 /// GPT-5.5 renamed GPT-5's "minimal" to "none"; `none` is the low-latency
 /// default for the cascade.
@@ -36,6 +49,7 @@ export interface PlaybackCursor {
 export interface VoiceConnectKeys {
   openaiApiKey?: string;
   elevenLabsApiKey?: string;
+  xaiApiKey?: string;
 }
 
 /// Common surface driven by the daemon for either voice pipeline.
@@ -60,6 +74,9 @@ export interface VoiceBridge {
 export interface VoiceHostCallbacks {
   getWorkspace: () => string;
   getAvailableWorkspaces?: () => readonly string[];
+  /// Creates a git worktree for a registered repository and registers it, so a
+  /// second agent can work on that repository concurrently.
+  createWorktree?: (repositoryId: string | null, name: string) => Promise<{ path: string; branch: string }>;
   getCodingProfiles?: () => readonly string[];
   getComputerCapabilities?: () => readonly ComputerCapability[];
   getComputerConfirmationMode?: () => ComputerConfirmationMode;

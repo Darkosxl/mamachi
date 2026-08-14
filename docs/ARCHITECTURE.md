@@ -208,8 +208,10 @@ passes `artifact.id` as the signal id, so an artifact can never double-record.
 `assertStateInvariants` after **every** event:
 
 - no duplicate queue ids; every queued id exists and is `queued`
-- `activeTaskId`, if set, names a task in `running | pause_requested | paused |
-  awaiting_user` and not simultaneously queued
+- every lane holder names a task in `running | pause_requested | paused |
+  awaiting_user`, targets the repository whose lane it holds, holds at most one
+  lane, and is not simultaneously queued
+- no task has an `activeRunId` without holding its repository's lane
 - `activeRunId` resolves to a run of that task in `running` or `interrupted`
 - at most one `open` question per task, and an open question implies
   `awaiting_user`
@@ -224,11 +226,93 @@ States: `queued | running | pause_requested | paused | awaiting_user |
 completed | failed | cancelled`. A **run** is one execution segment under one
 task-spec revision; every resume, answer, and approval mints a fresh `runId`.
 
-**One mutating job, globally.** Three mechanisms enforce it: `activeTaskId` is a
-single slot; `#submit` only emits `task.started` when the slot is free; and
-handoff is atomic — `#finishTask` and `#cancel` emit the next task's
-`task.started` *in the same transaction* as the terminal event. No scheduler
-tick, no race window.
+**One mutating job per working tree.** The contended resource is the working
+tree, not the daemon: two agents in one checkout would overwrite each other, while
+agents in different checkouts cannot interact. So concurrency is bounded by a
+*lane* per checkout rather than one global slot.
+
+Lanes are keyed by `repositoryId`, which is an absolute path, so a git worktree is
+automatically its own lane — that is what lets one repository host several agents
+(`workspace.createWorktree`). One consequence needs care: in a linked worktree
+`.git` is a *file*, and a commit writes to the worktree's git directory and the
+main repository's shared store, both outside the tree. `gitWritableRoots` resolves
+both so a commit-authorizing task is not sandboxed out of committing.
+
+**The policy hook is the daemon, not a shell pipeline.** Codex and Claude call a
+PreToolUse hook before every tool call, and Mamachi's answer to it is authoritative
+— the hook fails closed, so a hook that cannot execute denies everything. It used
+to be a POSIX one-liner around `/usr/bin/curl`, which meant tool authorization —
+and therefore the entire coding path — only functioned on macOS. It now invokes
+this daemon's own binary with `--mamachi-policy-hook`, reading the payload from
+stdin and POSTing it to the loopback policy service. `policyHookCommand` passes the
+entry script when `execPath` is the Bun runtime and omits it for the packaged
+single-file build, and quotes every part so the string survives both `sh` and
+`cmd.exe`.
+
+**Read-only tasks are scheduled outside the lanes.** A lookup that only reads can
+safely run beside the agent that is writing, so `spec.mode === "read_only"` claims
+no lane and is tracked in `state.readOnlyRuns` against its own budget
+(`maxConcurrentReadOnlyAgents`, default 2). Keeping the budgets separate is
+deliberate: answering "what does this module do" must never be blocked by the
+coding work it is about, and a burst of lookups must never starve the coder.
+
+The safety of that concurrency rests entirely on read-only actually being
+read-only, so it is enforced in `assessToolCall`, not by the prose constraint the
+lookup's spec also carries. A read-only task gets exactly the automatic,
+non-mutating subset; anything that writes, publishes, deploys or reaches outside
+the repository is **rejected**, never raised as an approval card, because a user
+cannot meaningfully approve a second agent writing the tree the first is editing.
+`toolMayMutate` is shared with the workspace guard so policy and write attribution
+cannot disagree about what counts as a write. The runner pool keys these tasks by
+task id rather than repository, since sharing the lane's runner would tear down the
+coding agent's own child process.
+
+**Steering an external backend.** OMP is embedded, so `steer` injects into the
+live session mid-turn. Codex and Claude are driven non-interactively: each process
+reads its prompt from stdin once, and neither CLI's hook contract carries text
+*into* a running turn — the PreToolUse rendezvous can only allow or deny. So
+`askCoder` / `steer` / `followUp` queue a `TurnContinuation` and deliver it as the
+next turn's prompt on the same persisted session, which keeps context. A follow-up
+or question is delivered at the turn's natural end, *before* completion is
+reported, so it cannot be lost by the task finishing first; a steer additionally
+kills the process at its next boundary so it lands promptly. That kill makes the
+exit code non-zero, which is why the steering check sits above the error branch
+alongside the pause checks, and why the interrupted turn's changed files are still
+recorded as evidence. A question's answer arrives in the summary of the turn it was
+delivered *into*, so the `coder.answered` relay is armed on delivery and fires when
+that turn ends.
+
+Concurrent agents also multiply provider load, so a transient rate limit is
+retried rather than failed: both runners wait a bounded, clamped delay and resume
+the same session (`rate-limit.ts`). Limits that will not clear on their own are
+excluded, because retrying spent quota would loop and tell the user nothing.
+
+On top of lane exclusivity sits a **concurrency budget** (`maxConcurrentAgents`,
+default 3): every live agent is another child process and provider stream on one
+account, so registering twenty repositories must not start twenty agents. The
+budget counts only lanes with a live `activeRunId`. A `paused` or `awaiting_user`
+task keeps its lane reserved for its own resume but releases its budget, so
+`#admitQueuedEvents` is also called on the paths that end a run without ending the
+task — otherwise a handful of tasks parked on approval cards would stall the queue
+behind them.
+
+Four mechanisms enforce it: `state.lanes` maps `repositoryId → taskId` and admits
+one holder per repository; `applyEvent` refuses a `task.started` whose lane is
+already owned; `assertStateInvariants` rejects any task holding a live run
+without its lane; and handoff is atomic — `#finishTask` and `#cancel` emit the
+next admissible task's `task.started` *in the same transaction* as the terminal
+event, via `#admitQueuedEvents`. No scheduler tick, no race window.
+
+A task holds its lane from `task.started` until a terminal state, so `paused` and
+`awaiting_user` tasks keep their repository reserved for their own resume —
+exactly as the single-slot design behaved. `snapshot.activeTaskId` remains the
+most recently started lane holder, which is why single-repository clients needed
+no changes; `snapshot.lanes` is the full picture.
+
+Each lane also gets its own coding agent. `CodingRunner` and the backend runners
+under it are single-task by construction (one child process, one session, one
+`#taskId`), so `CodingRunnerPool` keys a runner per repository and routes events
+by `event.taskId` instead of making those runners re-entrant.
 
 **Queue priority.** A task with `spec.codingProfileId === "fast"` appends to the
 end. Anything else inserts before the first queued fast task, so substantive

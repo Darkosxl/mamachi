@@ -2,9 +2,10 @@ import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { MamachiIpcServer } from "./ipc-server.ts";
-import { CodingRunner } from "./coding-runner.ts";
+import { CodingRunnerPool } from "./coding-runner-pool.ts";
 import { RealtimeBridge } from "./realtime-bridge.ts";
 import { CascadeBridge } from "./cascade-bridge.ts";
+import { defaultGrokModel, defaultGrokVoice, grokRealtimeEndpoint } from "./voice-bridge.ts";
 import { createVoiceToolkit } from "./voice-toolkit.ts";
 import type { ContextKind } from "./artifact-store.ts";
 import type { ComputerControlRequest } from "./computer-control.ts";
@@ -19,6 +20,14 @@ import { MacComputerController } from "./computer-control.ts";
 import { OmpObserverBackend, PassiveObserver } from "./observer.ts";
 import { VoiceBriefStore } from "./voice-brief-store.ts";
 import { resolveEncryptionKey } from "./encryption-key.ts";
+import { policyHookFlag, runPolicyHook } from "./policy-hook.ts";
+
+// The coding CLIs invoke this same binary as their PreToolUse hook, so that mode
+// has to be handled before any daemon state is touched.
+if (process.argv.includes(policyHookFlag)) {
+  await runPolicyHook();
+  process.exit(0);
+}
 
 const token = process.env["MAMACHI_TOKEN"] ?? Bun.randomUUIDv7();
 const port = Number.parseInt(process.env["MAMACHI_PORT"] ?? "47821", 10);
@@ -45,6 +54,7 @@ const codingProviderKeys = {
 };
 const realtimeDevelopmentApiKey = codingProviderKeys.openai;
 const elevenLabsDevelopmentApiKey = process.env["MAMACHI_ELEVENLABS_API_KEY"] ?? null;
+const xaiDevelopmentApiKey = process.env["XAI_API_KEY"] ?? null;
 const authStorage = await discoverAuthStorage();
 for (const [provider, apiKey] of Object.entries(codingProviderKeys)) {
   if (apiKey) authStorage.setRuntimeApiKey(provider, apiKey);
@@ -57,11 +67,13 @@ delete process.env["ANTHROPIC_API_KEY"];
 delete process.env["OPENAI_API_KEY"];
 delete process.env["GEMINI_API_KEY"];
 delete process.env["MAMACHI_ELEVENLABS_API_KEY"];
+delete process.env["XAI_API_KEY"];
 const briefStore = new VoiceBriefStore(databasePath, encryptionKey);
 
-let runner: CodingRunner | null = null;
+let runner: CodingRunnerPool | null = null;
 let realtime: RealtimeBridge | null = null;
 let cascade: CascadeBridge | null = null;
+let grok: RealtimeBridge | null = null;
 let observer: PassiveObserver | null = null;
 let observerBackend: OmpObserverBackend | null = null;
 const requestedCodingBackend = process.env["MAMACHI_CODING_BACKEND"];
@@ -72,6 +84,11 @@ const initialRuntimeSettings: RuntimeSettings = {
   ...defaultRuntimeSettings,
   codingBackend: initialCodingBackend,
   primaryModel: process.env["MAMACHI_CODING_MODEL"] ?? defaultRuntimeSettings.primaryModel,
+  // Fast routing serves research, lookups and every read-only task. Its default
+  // model authenticates through a Codex subscription, so a deployment holding only
+  // an API key needs to point it somewhere that key can reach — otherwise coding
+  // works and every lookup fails.
+  fastModel: process.env["MAMACHI_FAST_MODEL"] ?? defaultRuntimeSettings.fastModel,
 };
 let runtimeSettings = initialRuntimeSettings;
 const computerController = new MacComputerController({
@@ -80,8 +97,14 @@ const computerController = new MacComputerController({
 // Engine dispatch: `settings.update` selects which bridge serves the voice
 // hooks. Both bridges exist for the whole daemon lifetime; only the active
 // one holds provider sockets.
+function bridgeFor(engine: RuntimeSettings["voiceEngine"]): RealtimeBridge | CascadeBridge | null {
+  if (engine === "cascade") return cascade;
+  if (engine === "grok") return grok;
+  return realtime;
+}
+
 function activeVoice(): RealtimeBridge | CascadeBridge | null {
-  return runtimeSettings.voiceEngine === "cascade" ? cascade : realtime;
+  return bridgeFor(runtimeSettings.voiceEngine);
 }
 
 // Daemon stderr is invisible in the bundled app but captured when running
@@ -93,8 +116,16 @@ function voiceLog(at: string, detail: Record<string, unknown> = {}): void {
 
 let audioChunksForwarded = 0;
 
-async function activeVoiceConnect(keys: { apiKey?: string; elevenLabsApiKey?: string }): Promise<void> {
-  voiceLog("connect", { hasOpenAiKey: !!keys.apiKey, hasElevenLabsKey: !!keys.elevenLabsApiKey });
+async function activeVoiceConnect(keys: {
+  apiKey?: string;
+  elevenLabsApiKey?: string;
+  xaiApiKey?: string;
+}): Promise<void> {
+  voiceLog("connect", {
+    hasOpenAiKey: !!keys.apiKey,
+    hasElevenLabsKey: !!keys.elevenLabsApiKey,
+    hasXaiKey: !!keys.xaiApiKey,
+  });
   try {
     if (runtimeSettings.voiceEngine === "cascade") {
       await cascade?.connect({
@@ -103,16 +134,31 @@ async function activeVoiceConnect(keys: { apiKey?: string; elevenLabsApiKey?: st
       });
       return;
     }
+    if (runtimeSettings.voiceEngine === "grok") {
+      await grok?.connect(keys.xaiApiKey ? { xaiApiKey: keys.xaiApiKey } : {});
+      return;
+    }
     await realtime?.connect(keys.apiKey ? { openaiApiKey: keys.apiKey } : {});
   } catch (error) {
     voiceLog("connect.failed", { error: error instanceof Error ? error.message : String(error) });
     throw error;
   }
 }
+// Each live agent is another coding process and provider stream on one account,
+// so total concurrency is capped independently of how many repositories are
+// registered.
+const configuredMaxAgents = Number.parseInt(process.env["MAMACHI_MAX_CONCURRENT_AGENTS"] ?? "", 10);
+const configuredMaxLookups = Number.parseInt(process.env["MAMACHI_MAX_CONCURRENT_LOOKUPS"] ?? "", 10);
 const daemon = new MamachiIpcServer({
   token,
   port,
   databasePath,
+  ...(Number.isInteger(configuredMaxAgents) && configuredMaxAgents > 0
+    ? { maxConcurrentAgents: configuredMaxAgents }
+    : {}),
+  ...(Number.isInteger(configuredMaxLookups) && configuredMaxLookups > 0
+    ? { maxConcurrentReadOnlyAgents: configuredMaxLookups }
+    : {}),
   initialWorkspace: process.env["MAMACHI_WORKSPACE"] ?? process.cwd(),
   encryptionKey,
   hooks: {
@@ -175,8 +221,7 @@ const daemon = new MamachiIpcServer({
       if (previous.voiceEngine !== settings.voiceEngine) {
         // Retire the outgoing engine's provider session; conversation state
         // stays in-process so switching back resumes cleanly.
-        const retiring = previous.voiceEngine === "cascade" ? cascade : realtime;
-        void retiring?.disconnect();
+        void bridgeFor(previous.voiceEngine)?.disconnect();
       }
       if (
         previous.cascadeReasoningEffort !== settings.cascadeReasoningEffort ||
@@ -204,7 +249,9 @@ const daemon = new MamachiIpcServer({
 
 const voiceCallbacks = {
   getWorkspace: () => daemon.workspace,
-  getAvailableWorkspaces: () => [daemon.workspace],
+  getAvailableWorkspaces: () => daemon.workspaces,
+  createWorktree: (repositoryId: string | null, name: string) =>
+    daemon.createRegisteredWorktree(repositoryId, name),
   getCodingProfiles: () => ["auto", "primary", "fast"],
   getComputerCapabilities: () => runtimeSettings.computerCapabilities,
   getComputerConfirmationMode: () => runtimeSettings.computerConfirmationMode,
@@ -252,6 +299,23 @@ function buildCascade(): CascadeBridge {
 }
 cascade = buildCascade();
 
+// Grok Voice Agent speaks OpenAI's Realtime protocol, so the same bridge serves
+// it with a different endpoint, model, voice and key.
+grok = new RealtimeBridge({
+  ...(xaiDevelopmentApiKey ? { apiKey: xaiDevelopmentApiKey } : {}),
+  ...voiceCallbacks,
+  endpoint: grokRealtimeEndpoint,
+  model: process.env["MAMACHI_GROK_MODEL"] ?? defaultGrokModel,
+  voice: process.env["MAMACHI_GROK_VOICE"] ?? defaultGrokVoice,
+  providerLabel: "Grok Voice Agent",
+  cumulativeInputTranscripts: true,
+  initialBriefs: briefStore.pending(),
+  onBriefQueued: (brief) => briefStore.save(brief),
+  onBriefDelivered: (taskIds) => briefStore.markDelivered(taskIds),
+  emitAudio: (pcm) => daemon.emitAudio(pcm),
+  initiallyEngaged: false,
+});
+
 observerBackend = new OmpObserverBackend(
   process.env["MAMACHI_OBSERVER_MODEL"] ?? initialRuntimeSettings.fastModel,
   authStorage,
@@ -262,7 +326,10 @@ observer = new PassiveObserver({
   emit: (type, payload) => daemon.emit(type, payload),
 });
 
-runner = new CodingRunner({
+// One agent per repository: the pool creates a runner the first time a lane
+// starts a task, so registering more workspaces is all it takes to get more
+// concurrent agents.
+runner = new CodingRunnerPool({
   authStorage,
   getTask: (taskId) => daemon.snapshot().tasks.find((task) => task.id === taskId),
   getArtifacts: (ids) => daemon.getArtifacts(ids),
@@ -294,6 +361,7 @@ if (connectionPath) {
       port: daemon.port,
       token,
       workspace: daemon.workspace,
+      workspaces: daemon.workspaces,
     }),
     { mode: 0o600 },
   );
@@ -317,6 +385,7 @@ async function stop(): Promise<void> {
   stopping = true;
   await realtime?.disconnect();
   await cascade?.disconnect();
+  await grok?.disconnect();
   cascade?.dispose();
   await runner?.dispose();
   await observer?.dispose();

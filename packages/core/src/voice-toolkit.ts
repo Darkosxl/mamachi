@@ -10,6 +10,7 @@ import type {
   ComputerControlResult,
 } from "./computer-control.ts";
 import type { TaskRecord } from "./domain.ts";
+import { crossReferenceComment } from "./pull-request.ts";
 import type {
   VoiceFunctionTool,
   VoiceToolHost,
@@ -157,6 +158,28 @@ ${this.#host.getWorkspace()}
       },
       {
         type: "function",
+        name: "list_agents",
+        description:
+          "List every coding agent running right now, one per repository, plus what is queued behind each. Use this before answering \"what's running\" when more than one repository is in play.",
+        parameters: emptyParameters,
+      },
+      {
+        type: "function",
+        name: "add_worktree",
+        description:
+          "Create a git worktree for a repository and register it, so a second agent can work on that same repository at the same time. Use this when the user wants parallel work in one repository. Name it after the work.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            repositoryId: { type: ["string", "null"] },
+            name: { type: "string", minLength: 1 },
+          },
+          required: ["repositoryId", "name"],
+        },
+      },
+      {
+        type: "function",
         name: "list_coding_profiles",
         description: "List coding profiles accepted by submit_task.",
         parameters: emptyParameters,
@@ -196,6 +219,60 @@ ${this.#host.getWorkspace()}
             codingProfileId: { type: ["string", "null"] },
           },
           required: ["repositoryId", "objective", "acceptanceCriteria", "constraints", "attachmentIds", "codingProfileId"],
+        },
+      },
+      {
+        type: "function",
+        name: "submit_linked_tasks",
+        description:
+          "Dispatch one coordinated change across several repositories at once — for example altering an API and updating the client that calls it. Each entry becomes its own task in its own repository, they run in parallel, and each agent is told which sibling repositories are part of the same change so its pull request can reference them. Use submit_task for work confined to one repository.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            summary: { type: "string", minLength: 1 },
+            tasks: {
+              type: "array",
+              minItems: 2,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  repositoryId: { type: "string", minLength: 1 },
+                  objective: { type: "string", minLength: 1 },
+                  acceptanceCriteria: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
+                  constraints: { type: "array", items: { type: "string", minLength: 1 } },
+                  codingProfileId: { type: ["string", "null"] },
+                },
+                required: ["repositoryId", "objective", "acceptanceCriteria", "constraints", "codingProfileId"],
+              },
+            },
+          },
+          required: ["summary", "tasks"],
+        },
+      },
+      {
+        type: "function",
+        name: "get_link_group",
+        description:
+          "Report every repository in one coordinated cross-repository change, including which are done and which are blocked. Use this to answer whether a multi-repository change has fully landed.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: { linkGroupId: { type: "string", minLength: 1 } },
+          required: ["linkGroupId"],
+        },
+      },
+      {
+        type: "function",
+        name: "link_pull_requests",
+        description:
+          "Cross-reference the pull requests of a coordinated change, once at least two of its repositories have opened one. Dispatches a task that comments each pull request with links to its siblings; the comment is an external publication, so it still needs your approval.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: { linkGroupId: { type: "string", minLength: 1 } },
+          required: ["linkGroupId"],
         },
       },
       {
@@ -256,6 +333,36 @@ ${this.#host.getWorkspace()}
             question: { type: "string", minLength: 1 },
           },
           required: ["taskId", "question"],
+        },
+      },
+      {
+        type: "function",
+        name: "steer_coder",
+        description:
+          "Give the running coding agent a low-risk clarification that stays inside the accepted specification — a preference or a detail it does not need to stop for. Use propose_task_change instead when the request changes what counts as done.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            taskId: { type: "string", minLength: 1 },
+            clarification: { type: "string", minLength: 1 },
+          },
+          required: ["taskId", "clarification"],
+        },
+      },
+      {
+        type: "function",
+        name: "follow_up_coder",
+        description:
+          "Add non-urgent extra work to the task the agent is already running, inside the accepted specification. The agent completes it before finishing.",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            taskId: { type: "string", minLength: 1 },
+            addition: { type: "string", minLength: 1 },
+          },
+          required: ["taskId", "addition"],
         },
       },
       {
@@ -476,6 +583,79 @@ ${this.#host.getWorkspace()}
           ? { repositoryId: active, path: active }
           : { repositories: [...new Set(this.#host.getAvailableWorkspaces?.() ?? [active])] };
       }
+      case "list_agents": {
+        assertOnlyKeys(input, [], name);
+        const snapshot = this.#host.getSnapshot();
+        const byId = new Map(snapshot.tasks.map((task) => [task.id, task]));
+        const agents = (snapshot.lanes ?? []).flatMap((lane) => {
+          const task = byId.get(lane.taskId);
+          if (!task) return [];
+          return [
+            {
+              repositoryId: lane.repositoryId,
+              taskId: task.id,
+              state: task.state,
+              objective: task.spec.objective,
+              pendingQuestion: task.pendingQuestion,
+              currentStep: this.#host.getTaskFacts?.(task.id)?.currentStep ?? null,
+              queuedBehind: snapshot.queue.filter(
+                (queuedId) => byId.get(queuedId)?.repositoryId === lane.repositoryId,
+              ).length,
+              ...(task.spec.linkGroupId ? { linkGroupId: task.spec.linkGroupId } : {}),
+            },
+          ];
+        });
+        return {
+          agents,
+          // Read-only lookups hold no lane; they run beside the agents above, so
+          // they are reported separately rather than as competing agents.
+          lookups: (snapshot.readOnlyRuns ?? []).flatMap((taskId) => {
+            const task = byId.get(taskId);
+            if (!task) return [];
+            return [
+              {
+                taskId: task.id,
+                repositoryId: task.repositoryId,
+                state: task.state,
+                objective: task.spec.objective,
+                currentStep: this.#host.getTaskFacts?.(task.id)?.currentStep ?? null,
+              },
+            ];
+          }),
+          // Repositories with no agent yet are idle and immediately dispatchable.
+          idleRepositories: (this.#host.getAvailableWorkspaces?.() ?? [this.#host.getWorkspace()]).filter(
+            (repositoryId) => !agents.some((agent) => agent.repositoryId === repositoryId),
+          ),
+        };
+      }
+      case "add_worktree": {
+        assertOnlyKeys(input, ["repositoryId", "name"], name);
+        const worktreeName = input["name"];
+        if (typeof worktreeName !== "string" || worktreeName.trim().length === 0) {
+          throw new Error("name must be a non-empty string");
+        }
+        const repositoryId = input["repositoryId"];
+        if (repositoryId !== null && typeof repositoryId !== "string") {
+          throw new Error("repositoryId must be a repository path or null");
+        }
+        if (!this.#host.createWorktree) {
+          return {
+            status: "rejected",
+            code: "worktree_unavailable",
+            explanation: "This daemon cannot create worktrees",
+          };
+        }
+        try {
+          const created = await this.#host.createWorktree(repositoryId, worktreeName);
+          return { status: "accepted", ...created };
+        } catch (error) {
+          return {
+            status: "rejected",
+            code: "worktree_failed",
+            explanation: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
       case "list_coding_profiles":
         assertOnlyKeys(input, [], name);
         return { profiles: [...new Set(this.#host.getCodingProfiles?.() ?? ["auto", "primary", "fast"])] };
@@ -537,6 +717,158 @@ ${this.#host.getWorkspace()}
           }
         }
         return result;
+      }
+      case "submit_linked_tasks": {
+        assertOnlyKeys(input, ["summary", "tasks"], name);
+        const summary = requireString(input["summary"], "summary");
+        const entries = input["tasks"];
+        if (!Array.isArray(entries) || entries.length < 2) {
+          throw new Error("submit_linked_tasks needs at least two tasks");
+        }
+        const parsed = entries.map((entry, index) => {
+          if (!isObject(entry)) throw new Error(`tasks[${index}] must be an object`);
+          assertOnlyKeys(
+            entry,
+            ["repositoryId", "objective", "acceptanceCriteria", "constraints", "codingProfileId"],
+            `tasks[${index}]`,
+          );
+          return {
+            repositoryId: requireString(entry["repositoryId"], `tasks[${index}].repositoryId`),
+            objective: requireString(entry["objective"], `tasks[${index}].objective`),
+            acceptanceCriteria: requireStringArray(
+              entry["acceptanceCriteria"],
+              `tasks[${index}].acceptanceCriteria`,
+              false,
+            ),
+            constraints: requireStringArray(entry["constraints"], `tasks[${index}].constraints`, true),
+            codingProfileId: requireNullableString(entry["codingProfileId"], `tasks[${index}].codingProfileId`),
+          };
+        });
+        const repositories = parsed.map((entry) => entry.repositoryId);
+        if (new Set(repositories).size !== repositories.length) {
+          // Two entries in one repository would contend for a single lane, so the
+          // second would silently queue rather than run alongside the others.
+          throw new Error("Each linked task must target a different repository or worktree");
+        }
+
+        const linkGroupId = Bun.randomUUIDv7();
+        const submitted: Array<{ repositoryId: string; taskId: string | null; status: string }> = [];
+        for (const entry of parsed) {
+          const siblings = repositories.filter((repository) => repository !== entry.repositoryId);
+          const result = await this.#host.executeCommand({
+            id: Bun.randomUUIDv7(),
+            type: "task.submit",
+            actor: "voice",
+            expectedRevision: null,
+            payload: {
+              repositoryId: entry.repositoryId,
+              objective: entry.objective,
+              acceptanceCriteria: entry.acceptanceCriteria,
+              // Sibling awareness rides in the accepted spec so it reaches the
+              // coding agent's prompt through the existing constraint path, with
+              // no change to either runner.
+              constraints: [
+                ...entry.constraints,
+                `This is part of a coordinated change (${linkGroupId}): ${summary}`,
+                `Sibling repositories in the same change: ${siblings.join(", ")}. If you open a pull request, state that it belongs to coordinated change ${linkGroupId} and name the sibling repositories, so the pull requests are mutually discoverable.`,
+              ],
+              attachmentIds: [],
+              codingProfileId: entry.codingProfileId,
+              linkGroupId,
+            },
+          });
+          submitted.push({
+            repositoryId: entry.repositoryId,
+            taskId: result.status === "accepted" ? result.taskId ?? null : null,
+            status: result.status,
+          });
+        }
+        return {
+          linkGroupId,
+          summary,
+          tasks: submitted,
+          accepted: submitted.filter((entry) => entry.status === "accepted").length,
+        };
+      }
+      case "get_link_group": {
+        assertOnlyKeys(input, ["linkGroupId"], name);
+        const linkGroupId = requireString(input["linkGroupId"], "linkGroupId");
+        const snapshot = this.#host.getSnapshot();
+        const members = snapshot.tasks.filter((task) => task.spec.linkGroupId === linkGroupId);
+        if (members.length === 0) {
+          return { status: "not_found", explanation: `No tasks belong to change ${linkGroupId}` };
+        }
+        return {
+          linkGroupId,
+          tasks: members.map((task) => ({
+            taskId: task.id,
+            repositoryId: task.repositoryId,
+            state: task.state,
+            objective: task.spec.objective,
+            summary: task.terminalSummary,
+            pendingQuestion: task.pendingQuestion,
+            pullRequests: this.#host.getTaskFacts?.(task.id)?.pullRequests ?? [],
+          })),
+          // The change is only landed once every repository in it is done.
+          complete: members.every((task) => task.state === "completed"),
+          blocked: members.filter((task) => task.state === "awaiting_user").map((task) => task.id),
+        };
+      }
+      case "link_pull_requests": {
+        assertOnlyKeys(input, ["linkGroupId"], name);
+        const linkGroupId = requireString(input["linkGroupId"], "linkGroupId");
+        const withPullRequests = this.#host
+          .getSnapshot()
+          .tasks.filter((task) => task.spec.linkGroupId === linkGroupId)
+          .map((task) => ({ task, pullRequests: this.#host.getTaskFacts?.(task.id)?.pullRequests ?? [] }))
+          .filter((member) => member.pullRequests.length > 0);
+        // Cross-linking is only meaningful once at least two siblings have a
+        // pull request to point at.
+        if (withPullRequests.length < 2) {
+          return {
+            status: "rejected",
+            code: "not_enough_pull_requests",
+            explanation: `Change ${linkGroupId} has ${withPullRequests.length} repository with a recorded pull request; at least two are needed to cross-link.`,
+          };
+        }
+
+        const allUrls = withPullRequests.flatMap((member) => member.pullRequests);
+        const instructions = allUrls.map((url) => {
+          const siblings = allUrls.filter((candidate) => candidate !== url);
+          return `Comment on ${url} with:\n${crossReferenceComment(linkGroupId, siblings)}`;
+        });
+        // Dispatched as a task rather than performed here, so the comment passes
+        // through the same risk policy and approval card as any other publishing
+        // effect. `gh pr comment` takes a URL, so one repository can post them all
+        // and only one lane is occupied.
+        const hostRepository = withPullRequests[0]!.task.repositoryId;
+        const result = await this.#host.executeCommand({
+          id: Bun.randomUUIDv7(),
+          type: "task.submit",
+          actor: "voice",
+          expectedRevision: null,
+          payload: {
+            repositoryId: hostRepository,
+            objective: `Cross-reference the ${allUrls.length} pull requests of coordinated change ${linkGroupId} by commenting on each one with links to the others.`,
+            acceptanceCriteria: allUrls.map((url) => `${url} has a comment listing its sibling pull requests`),
+            constraints: [
+              // Phrased so `taskAllowsGitMetadataWrite` reads it as an explicit
+              // refusal, keeping this task in the no-commit sandbox.
+              "Do not commit or stage anything.",
+              "Only add comments to the pull requests listed below. Do not edit code, push, merge, or change any pull request's state.",
+              ...instructions,
+            ],
+            attachmentIds: [],
+            codingProfileId: "fast",
+            linkGroupId,
+          },
+        });
+        return {
+          status: result.status,
+          ...(result.status === "accepted" ? { taskId: result.taskId ?? null } : {}),
+          linkGroupId,
+          pullRequests: allUrls,
+        };
       }
       case "get_task_status": {
         assertOnlyKeys(input, ["taskId", "view"], name);
@@ -634,6 +966,25 @@ ${this.#host.getWorkspace()}
           return { status: "rejected", code: "task_not_found", explanation: "No matching task exists" };
         }
         if (!this.#host.askCoder || !(await this.#host.askCoder(taskId, question))) {
+          return {
+            status: "rejected",
+            code: "coder_unavailable",
+            explanation: "The live coding agent is unavailable for this task",
+          };
+        }
+        return { status: "accepted", eventId: Bun.randomUUIDv7(), taskId };
+      }
+      case "steer_coder":
+      case "follow_up_coder": {
+        const field = name === "steer_coder" ? "clarification" : "addition";
+        assertOnlyKeys(input, ["taskId", field], name);
+        const taskId = requireString(input["taskId"], "taskId");
+        const text = requireString(input[field], field);
+        if (!this.#host.getSnapshot().tasks.some((task) => task.id === taskId)) {
+          return { status: "rejected", code: "task_not_found", explanation: "No matching task exists" };
+        }
+        const deliver = name === "steer_coder" ? this.#host.steerCoder : this.#host.followUpCoder;
+        if (!deliver || !(await deliver(taskId, text))) {
           return {
             status: "rejected",
             code: "coder_unavailable",
@@ -763,6 +1114,10 @@ ${this.#host.getWorkspace()}
             ],
             attachmentIds: [],
             codingProfileId: "fast",
+            // Runs beside whatever agent is already coding in this repository, and
+            // policy rejects any write, so the restriction is enforced rather than
+            // merely requested above.
+            mode: "read_only",
           },
         });
       }
@@ -804,6 +1159,7 @@ ${this.#host.getWorkspace()}
             ],
             attachmentIds: [],
             codingProfileId: "fast",
+            mode: "read_only",
           },
         });
       }
@@ -1138,6 +1494,7 @@ ${this.#host.getWorkspace()}
       repositoryId: task.repositoryId,
       summary: task.terminalSummary,
       queuePosition: snapshot.queue.indexOf(task.id),
+      ...(task.spec.linkGroupId ? { linkGroupId: task.spec.linkGroupId } : {}),
     };
     if (view === "brief") return brief;
     if (view === "current_step") {
@@ -1161,7 +1518,12 @@ ${this.#host.getWorkspace()}
       };
     }
     if (view === "changes") {
-      return { ...brief, changedFiles: facts?.changedFiles ?? [], recentActivity: facts?.recentActivity ?? [] };
+      return {
+        ...brief,
+        changedFiles: facts?.changedFiles ?? [],
+        pullRequests: facts?.pullRequests ?? [],
+        recentActivity: facts?.recentActivity ?? [],
+      };
     }
     if (view === "verification") {
       return {

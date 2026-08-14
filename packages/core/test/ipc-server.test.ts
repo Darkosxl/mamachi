@@ -304,3 +304,150 @@ test("IPC artifact getters enforce task ownership", async () => {
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("IPC registers extra repositories and dispatches to each concurrently", async () => {
+  const alpha = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-repo-alpha-")));
+  const beta = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-repo-beta-")));
+  const server = new MamachiIpcServer({
+    token: "multi-repo-token",
+    port: 0,
+    initialWorkspace: alpha,
+  });
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, {
+    headers: { Authorization: "Bearer multi-repo-token" },
+  });
+  // Closing the server can reset an open socket; without a permanent listener
+  // that becomes an unhandled 'error' event that fails an unrelated test.
+  socket.on("error", () => {});
+  const submit = (repositoryId: string) =>
+    request(socket, "command.execute", {
+      command: {
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: {
+          repositoryId,
+          objective: `Change behavior in ${repositoryId}`,
+          acceptanceCriteria: ["The changed behavior is verified"],
+          constraints: [],
+          attachmentIds: [],
+          codingProfileId: null,
+        },
+      },
+    });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", () => resolve());
+      socket.once("error", reject);
+    });
+
+    // An unregistered repository is refused.
+    const unregistered = await submit(beta);
+    expect((unregistered.result as { status?: string; code?: string }).code).toBe("workspace_mismatch");
+
+    // Registering beta must not steal focus from alpha.
+    const registered = await request(socket, "workspace.register", { path: beta });
+    expect(registered.ok).toBe(true);
+    expect((registered.result as { workspaces: string[] }).workspaces).toEqual([alpha, beta]);
+    expect(server.workspace).toBe(alpha);
+
+    expect((await submit(alpha)).ok).toBe(true);
+    expect((await submit(beta)).ok).toBe(true);
+
+    // Both repositories hold a lane, so both agents run at once.
+    const lanes = server.snapshot().lanes ?? [];
+    expect(lanes.map((lane) => lane.repositoryId).sort()).toEqual([alpha, beta].sort());
+    expect(server.snapshot().queue).toEqual([]);
+    expect(server.snapshot().tasks.filter((task) => task.state === "running")).toHaveLength(2);
+
+    // A repository with a live agent cannot be dropped.
+    const forgotten = await request(socket, "workspace.forget", { path: beta });
+    expect(forgotten.ok).toBe(false);
+    expect(forgotten.error).toContain("still running");
+  } finally {
+    socket.close();
+    server.close();
+    rmSync(alpha, { recursive: true, force: true });
+    rmSync(beta, { recursive: true, force: true });
+  }
+});
+
+test("IPC creates a worktree so one repository hosts two concurrent agents", async () => {
+  const repository = realpathSync(mkdtempSync(join(tmpdir(), "mamachi-wt-repo-")));
+  writeFileSync(join(repository, "app.ts"), "export {};\n");
+  for (const args of [
+    ["git", "init", "-q", "-b", "main", "."],
+    ["git", "config", "user.email", "test@example.com"],
+    ["git", "config", "user.name", "Test"],
+    ["git", "add", "-A"],
+    ["git", "commit", "-qm", "init"],
+  ]) {
+    const child = Bun.spawn(args, { cwd: repository, stdout: "pipe", stderr: "pipe" });
+    if ((await child.exited) !== 0) throw new Error(await new Response(child.stderr).text());
+  }
+
+  const server = new MamachiIpcServer({
+    token: "worktree-token",
+    port: 0,
+    initialWorkspace: repository,
+  });
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, {
+    headers: { Authorization: "Bearer worktree-token" },
+  });
+  socket.on("error", () => {});
+  const submit = (repositoryId: string) =>
+    request(socket, "command.execute", {
+      command: {
+        id: Bun.randomUUIDv7(),
+        type: "task.submit",
+        actor: "voice",
+        expectedRevision: null,
+        payload: {
+          repositoryId,
+          objective: `Work in ${repositoryId}`,
+          acceptanceCriteria: ["Verified"],
+          constraints: [],
+          attachmentIds: [],
+          codingProfileId: null,
+        },
+      },
+    });
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", () => resolve());
+      socket.once("error", reject);
+    });
+
+    const created = await request(socket, "workspace.createWorktree", { name: "second-agent" });
+    expect(created.ok).toBe(true);
+    const worktree = created.result as { path: string; branch: string; repository: string };
+    expect(worktree.branch).toBe("second-agent");
+    expect(worktree.repository).toBe(repository);
+    // The worktree is registered automatically and is a distinct path.
+    expect(worktree.path).not.toBe(repository);
+    expect((created.result as { workspaces: string[] }).workspaces).toContain(worktree.path);
+
+    // Two agents now run against the same repository, in separate checkouts.
+    expect((await submit(repository)).ok).toBe(true);
+    expect((await submit(worktree.path)).ok).toBe(true);
+    const lanes = server.snapshot().lanes ?? [];
+    expect(lanes).toHaveLength(2);
+    expect(lanes.map((lane) => lane.repositoryId).sort()).toEqual([repository, worktree.path].sort());
+    expect(server.snapshot().queue).toEqual([]);
+
+    // A worktree can only be created for a repository Mamachi already knows.
+    const unknown = await request(socket, "workspace.createWorktree", {
+      name: "nope",
+      path: tmpdir(),
+    });
+    expect(unknown.ok).toBe(false);
+  } finally {
+    socket.close();
+    server.close();
+    rmSync(repository, { recursive: true, force: true });
+    rmSync(`${repository}-worktrees`, { recursive: true, force: true });
+  }
+});

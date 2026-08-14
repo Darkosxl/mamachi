@@ -69,6 +69,9 @@ struct RepositoryChip: View {
 struct CodingStatusChip: View {
     let task: TaskViewState?
     var queueCount = 0
+    /// Number of agents holding a lane. Above one, the chip counts them instead
+    /// of describing a single agent's state.
+    var agentCount = 1
 
     private var color: Color {
         guard let task else { return .secondary }
@@ -77,6 +80,7 @@ struct CodingStatusChip: View {
 
     private var label: String {
         guard let task else { return "Coder idle" }
+        if agentCount > 1 { return "\(agentCount) agents coding" }
         switch task.state {
         case "awaiting_user": return "Needs your input"
         case "running": return task.phase.map { "Coding · \($0)" } ?? "Coding"

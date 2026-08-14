@@ -9,8 +9,10 @@ agent — [Oh My Pi](https://www.npmjs.com/package/@oh-my-pi/pi-coding-agent),
 coding. A realtime speech model handles the conversation. A deterministic local
 daemon owns task state, permissions, and evidence. The two never mix.
 
-Everything runs on your Mac. Your source never leaves it except through the
-coding agent you already use, to the provider you already pay.
+Everything runs on your own machine. Your source never leaves it except through
+the coding agent you already use, to the provider you already pay. The full
+voice experience is the macOS menu-bar app; Windows and Linux get the same daemon
+driven by a [terminal client](#windows-and-linux-terminal-client).
 
 > **Status: pre-1.0.** The full loop works end to end and is dogfooded daily,
 > but there are no signed release binaries yet — you build it yourself.
@@ -63,9 +65,16 @@ Mamachi is what we reach for when we *don't* want to sit there:
 - **Dispatch without context-switching.** Describe a change out loud while
   reviewing something else. The task is queued against a pinned repository with
   an immutable identity; you keep your editor focus.
-- **Queue depth.** One mutating job runs at a time, globally, by design. Extra
-  requests stack up in a queue you can reorder by voice. Substantive coding work
-  automatically jumps ahead of queued research and lookup tasks.
+- **Queue depth.** One mutating job runs at a time *per repository*. Register
+  several repositories and their agents run concurrently; a second request
+  against a repository that is already busy stacks up in a queue you can reorder
+  by voice. Substantive coding work automatically jumps ahead of queued research
+  and lookup tasks.
+
+- **Several repositories at once.** `add`/*Add Repositories* registers each
+  checkout you want in play. Dispatch into each by name and they proceed in
+  parallel — including landing changes and opening a pull request in each one,
+  every publishing step still gated by its own approval card.
 - **Status without trace-reading.** "How's it going" returns phase, changed
   files, verification state, and evidence — derived from the event log, not from
   the model's memory of what it said earlier.
@@ -75,8 +84,15 @@ Mamachi is what we reach for when we *don't* want to sit there:
 - **Answering the coder.** When the agent asks a question, Mamachi relays it
   verbatim and will only forward an answer copied verbatim from your actual
   turn — no paraphrase, no invented reassurance.
-- **Delegated lookups.** `inspect_workspace` and `research_web` spawn read-only
-  fast tasks so "what does this module do" doesn't consume the mutating slot.
+- **Delegated lookups that run *while* it codes.** `inspect_workspace` and
+  `research_web` spawn read-only tasks that hold no lane, so "what does this module
+  do" is answered by a second agent working alongside the one making changes,
+  instead of queueing behind it. Read-only is enforced by policy, not requested in
+  prose: a write, a publish, or a read outside the repository is rejected outright
+  rather than raising an approval card, because you cannot safely approve a second
+  agent writing the tree the first one is editing. Lookups have their own small
+  budget (`MAMACHI_MAX_CONCURRENT_LOOKUPS`, default 2) so answering a question can
+  never be blocked by the coding work it is about.
 
 What we deliberately do *not* use it for: unattended work. Mamachi never
 switches branches, publishes, deploys, or opens a PR unless the accepted task
@@ -93,16 +109,18 @@ Near-term direction, roughly in order:
    notarization, icons, checksums, and a manual update policy are implemented;
    production-provider and fresh-machine acceptance remain release gates.
 2. **Editor-neutral clients.** The protocol is already editor-agnostic and
-   codegen'd; the VS Code extension is just the first consumer.
-3. **External-backend live steering.** Codex and Claude sessions persist and
-   resume, but in-turn `askCoder` / `steer` / `followUp` remain OMP-only.
+   codegen'd; the VS Code extension and the terminal client are the first two
+   consumers. A native Windows voice client (audio capture, overlay) is still
+   open.
+3. **In-turn external steering.** Steering now reaches every backend, but Codex
+   and Claude apply it at the next turn boundary on the same session rather than
+   mid-turn, because neither CLI exposes an input channel while a turn runs.
 4. **More backends and more engines.** Both are documented extension points —
    see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-Explicit non-goals: Windows/Linux clients, cloud workspaces, hosted accounts or
-billing, multiple simultaneous mutating jobs, automatic branches/commits/PRs,
-always-on background recording, and active reviewer agents that steer the coder
-behind your back.
+Explicit non-goals: cloud workspaces, hosted accounts or billing, *two agents
+mutating one working tree*, automatic branches/commits/PRs, always-on background
+recording, and active reviewer agents that steer the coder behind your back.
 
 ---
 
@@ -111,10 +129,10 @@ behind your back.
 | Path | What it is |
 |---|---|
 | `packages/protocol/` | Canonical JSON Schemas for every command and event, plus generated TypeScript and Swift bindings. Hand-written duplicate DTOs are prohibited. |
-| `packages/core/` | The Bun/TypeScript daemon: controller, SQLite event store, policy, evidence gate, observer, workspace guard, voice bridges, coding-agent runners. |
+| `packages/core/` | The Bun/TypeScript daemon: controller, SQLite event store, policy, evidence gate, observer, workspace guard, voice bridges, per-repository coding-agent runner pool, and the cross-platform terminal client. |
 | `apps/macos/` | SwiftUI menu-bar app: overlay, task drawer, audio, Keychain, onboarding, daemon supervision, packaging. |
 | `apps/vscode/` | VS Code extension for workspace identity and *explicit* editor context capture. |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [product requirements](docs/product-requirements.md), [status](docs/status.md). |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [product requirements](docs/product-requirements.md), [status](docs/status.md), [multi-agent changes](docs/multi-agent-changes.md), [live provider tests](docs/live-provider-tests.md). |
 
 ---
 
@@ -124,8 +142,9 @@ behind your back.
 - **Bun 1.3.14+**
 - **Swift 6.0 toolchain** (Xcode 16+) for the macOS app
 - At least one authenticated coding agent: `omp`, `codex`, or `claude`
-- An **OpenAI API key** for voice. The cascade engine additionally needs an
-  **ElevenLabs API key**.
+- A voice credential for whichever engine you pick: an **OpenAI API key** for
+  the `realtime` engine, an OpenAI **and** **ElevenLabs** key for `cascade`, or an
+  **xAI API key** for `grok`.
 
 Coding credentials are optional: Mamachi reuses your existing CLI logins and
 never copies their tokens.
@@ -156,6 +175,98 @@ There is also a scripted state-machine walkthrough with no providers attached:
 ```bash
 bun run demo
 ```
+
+### Work in several repositories at once
+
+Mamachi runs **one mutating agent per repository**, concurrently. The working
+tree is the contended resource, so two agents never share one checkout, while
+agents in different checkouts cannot interfere with each other.
+
+Register each repository you want in play — in the app under *Add Repositories*,
+or from the terminal client:
+
+```
+add ~/code/api
+add ~/code/web
+do ~/code/api Add a retry to the payments client
+do ~/code/web  Surface the retry state in the dashboard
+agents
+```
+
+Both dispatches start immediately in their own lanes. A second task aimed at a
+repository that is already busy queues behind that repository's agent and starts
+the moment it frees. Each repository lands its own changes and opens its own pull
+request; `git push` and `gh pr create` still raise an approval card per
+repository, so nothing is published without you.
+
+**Two agents on one repository.** A lane is one *working tree*, so a git worktree
+is a second lane for the same repository — which is how you parallelise work in a
+single repo:
+
+```
+worktree retry-logic          # adds a worktree on a new branch, and registers it
+agents
+```
+
+In the app that is *Add Worktree…*, or say "spin up a second agent on this repo".
+Worktrees are created as siblings of the main checkout, never nested inside it.
+
+**One change across several repositories.** For work that spans repos — altering
+an API and updating the client that calls it — the voice tool
+`submit_linked_tasks` dispatches one task per repository under a shared change id.
+They run in parallel, each agent is told which sibling repositories belong to the
+same change, and `get_link_group` reports whether the whole change has landed,
+including each repository's pull request.
+
+Pull-request URLs are read back out of recorded evidence — `gh pr create` prints
+them — so Mamachi never claims a pull request exists on a model's word. Once at
+least two repositories have one, `link_pull_requests` comments each pull request
+with links to its siblings. That comment is an external publication, so it is
+dispatched as a task and raises its own approval card rather than being posted
+behind your back.
+
+**Concurrency budget.** Lanes stop two agents sharing a checkout, but every live
+agent is another coding process and another provider stream on one account, so
+total concurrency is capped (default 3, `MAMACHI_MAX_CONCURRENT_AGENTS`).
+Registering twenty repositories does not start twenty agents. The budget counts
+agents that are actually running: a task parked on an approval card keeps its lane
+but frees its budget, so queued work elsewhere proceeds. A transient provider rate
+limit is waited out and the run resumes on any backend, rather than failing a run
+you would have to redo; a limit that will not clear on its own — spent quota,
+billing, a plan ceiling — still fails immediately and says so.
+
+### Windows and Linux terminal client
+
+The daemon is portable Bun/TypeScript. Everything platform-bound lives in the
+macOS app (overlay, audio capture, Keychain, wake gesture) or behind the
+computer-control tools, which reject with `unsupported_platform` off macOS. The
+policy hook the coding CLIs call is the daemon's own binary rather than a shell
+pipeline, so tool authorization works the same on every platform — that matters
+because the hook fails closed, and a hook that cannot run would deny every tool
+call. So off-macOS you run the daemon and drive it in text mode:
+
+```bash
+bun run daemon      # in one terminal
+bun run client      # in another
+```
+
+The client speaks the same authenticated WebSocket protocol as the Swift app and
+needs no native audio stack. It finds the daemon through
+`MAMACHI_CONNECTION_PATH`, or `MAMACHI_PORT` plus `MAMACHI_TOKEN`. Type `help`
+for the command list. Voice input and the overlay remain macOS-only.
+
+### Choosing a voice engine
+
+Pick the engine in Settings → Voice, or during onboarding: `realtime` (OpenAI
+speech-to-speech), `cascade` (ElevenLabs STT → GPT-5.5 → ElevenLabs TTS), or
+`grok` (xAI's Grok Voice Agent, `grok-voice-latest`). Each engine asks only for
+its own provider's key — Grok needs an xAI key and does not use an OpenAI one —
+and stores it in the Keychain like the others.
+
+Grok's realtime API is OpenAI-compatible, so it reuses the same bridge against
+`wss://api.x.ai/v1/realtime`. Headless, set `XAI_API_KEY`; override the model with
+`MAMACHI_GROK_MODEL` and the voice (`ara`, `rex`, `sal`, `eve`, `leo`) with
+`MAMACHI_GROK_VOICE`.
 
 ### Build and run the macOS app
 
@@ -220,8 +331,9 @@ Settings detects it and links straight to the relevant System Settings pane.
 1. You speak. The voice model collects intent — it never dispatches from
    hypotheticals or side conversation.
 2. `submit_task` creates a durable task pinned to a repository identity and
-   returns immediately. The coding agent starts independently; the voice model
-   stays free to talk.
+   returns immediately. It starts at once if that repository's lane is free,
+   otherwise it queues behind that repository's agent. The coding agent starts
+   independently; the voice model stays free to talk.
 3. Every tool the agent runs passes through a risk policy *before* it executes.
    Routine work proceeds; destructive, publishing, deploying, purchasing, or
    out-of-repository effects raise a visual approval card; credential access and

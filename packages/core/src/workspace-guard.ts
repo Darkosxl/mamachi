@@ -76,6 +76,25 @@ export function extractToolPaths(input: unknown): string[] {
 const shellMutationPattern =
   /(?:^|[;&|]\s*)(?:rm|mv|cp|mkdir|rmdir|touch|truncate|tee|install|patch|git\s+(?:checkout|switch|reset|restore|clean|apply))\b|(?:^|[^>])>(?!>)/i;
 
+/// Whether a tool call can change the working tree. Shared with the risk policy
+/// so read-only enforcement and write attribution agree on what "writes" means.
+export function toolMayMutate(toolName: string, input: unknown): boolean {
+  const details =
+    typeof input === "object" && input !== null && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {};
+  if (["edit", "write", "ast_edit"].includes(toolName)) return true;
+  if (
+    toolName === "lsp" &&
+    details["apply"] === true &&
+    ["rename", "rename_file", "code_actions"].includes(String(details["action"]))
+  ) {
+    return true;
+  }
+  const command = typeof details["command"] === "string" ? details["command"] : "";
+  return toolName === "bash" && shellMutationPattern.test(command);
+}
+
 function changedPaths(before: Map<string, string>, after: Map<string, string>): string[] {
   const paths = new Set([...before.keys(), ...after.keys()]);
   return [...paths].filter((path) => before.get(path) !== after.get(path)).sort();
@@ -312,11 +331,9 @@ export class WorkspaceGuard {
       toolName === "lsp" &&
       details["apply"] === true &&
       ["rename", "rename_file", "code_actions"].includes(String(details["action"]));
-    const command = typeof details["command"] === "string" ? details["command"] : "";
-    const shellMutates = toolName === "bash" && shellMutationPattern.test(command);
     return {
       targets,
-      canMutate: ["edit", "write", "ast_edit"].includes(toolName) || lspMutation || shellMutates,
+      canMutate: toolMayMutate(toolName, input),
       mayMutateUnknownFiles: toolName === "bash",
       replacesWholeFile: toolName === "write" || (lspMutation && String(details["action"]) === "rename_file"),
     };

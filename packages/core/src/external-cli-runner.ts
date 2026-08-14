@@ -1,6 +1,9 @@
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { gitLayout, gitWritableRoots } from "./worktree.ts";
+import { defaultRateLimitDelaysMs, isTransientRateLimit, rateLimitDelayMs } from "./rate-limit.ts";
+import { policyHookCommand } from "./policy-hook.ts";
 import type { ActionResult, DomainEvent } from "@mamachi/protocol";
 import type { EvidenceArtifact, ToolEvidenceInput } from "./artifact-store.ts";
 import type { TaskRecord } from "./domain.ts";
@@ -49,6 +52,8 @@ export interface ExternalCliRunnerOptions {
   executable?: string;
   workspaceGuard?: WorkspaceGuard;
   runtimeSettings?: RuntimeSettings;
+  /// Test seam; production uses `defaultRateLimitDelaysMs`.
+  rateLimitDelaysMs?: readonly number[];
 }
 
 interface CliProcess {
@@ -67,6 +72,16 @@ interface PolicyHookServer {
   token: string;
   stop(): void;
 }
+
+/// Text delivered into a resumed turn. External CLIs read their prompt from stdin
+/// once per process, so there is no mid-turn input channel: everything steered
+/// into a running agent is queued and delivered as the next turn's prompt on the
+/// same persisted session. `steer` additionally stops the current process at its
+/// next boundary so the clarification lands promptly instead of after the turn.
+type TurnContinuation = {
+  kind: "answer" | "ask" | "steer" | "followUp";
+  text: string;
+};
 
 interface ToolObservation {
   id: string;
@@ -108,14 +123,24 @@ function nonEmptyString(value: unknown): string | null {
 function executableCandidates(backend: ExternalCodingBackend): string[] {
   const home = homedir();
   const command = backend === "codex" ? "codex" : "claude";
-  const candidates = [
-    join(home, ".local", "bin", command),
-    join(home, ".bun", "bin", command),
-    join(home, ".npm-global", "bin", command),
-    join(home, ".claude", "local", command),
-    join("/opt/homebrew/bin", command),
-    join("/usr/local/bin", command),
+  // npm installs these as `.cmd` shims on Windows, so the bare name never exists
+  // there. Harmless on POSIX, where the suffixed paths simply do not exist.
+  const names = process.platform === "win32" ? [`${command}.cmd`, `${command}.exe`, command] : [command];
+  const directories = [
+    join(home, ".local", "bin"),
+    join(home, ".bun", "bin"),
+    join(home, ".npm-global", "bin"),
+    join(home, ".claude", "local"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    ...(process.platform === "win32"
+      ? [
+          join(process.env["APPDATA"] ?? join(home, "AppData", "Roaming"), "npm"),
+          join(home, "AppData", "Local", "Programs"),
+        ]
+      : []),
   ];
+  const candidates = directories.flatMap((directory) => names.map((name) => join(directory, name)));
   const nvmRoot = join(home, ".nvm", "versions", "node");
   try {
     const versions = readdirSync(nvmRoot, { withFileTypes: true })
@@ -123,7 +148,9 @@ function executableCandidates(backend: ExternalCodingBackend): string[] {
       .map((entry) => entry.name)
       .sort()
       .reverse();
-    for (const version of versions) candidates.push(join(nvmRoot, version, "bin", command));
+    for (const version of versions) {
+      for (const name of names) candidates.push(join(nvmRoot, version, "bin", name));
+    }
   } catch {
     // NVM is optional.
   }
@@ -231,6 +258,34 @@ function commandFromInput(input: Record<string, unknown>): string {
   return nonEmptyString(input["command"]) ?? nonEmptyString(input["cmd"]) ?? "";
 }
 
+/// Prompt lines for one steering continuation. Deliberately worded like the OMP
+/// runner's equivalents so a clarification means the same thing on every backend,
+/// and so none of them reads as a specification amendment.
+function continuationLines(continuation: TurnContinuation): string[] {
+  switch (continuation.kind) {
+    case "answer":
+      return [
+        `The exact answer to your pending question is: ${continuation.text}`,
+        "Continue the same task. Do not reinterpret this as a broader specification amendment.",
+      ];
+    case "ask":
+      return [
+        `Before continuing, answer this read-only user question from the current repository context: ${continuation.text}`,
+        "State the answer explicitly in your final summary and change nothing on account of it, then continue the accepted task.",
+      ];
+    case "steer":
+      return [
+        `Safe clarification for the current specification: ${continuation.text}`,
+        "Continue the same task under it. This is not a specification amendment.",
+      ];
+    case "followUp":
+      return [
+        `Non-urgent addition within the current specification: ${continuation.text}`,
+        "Complete it as part of this task before reporting the final result.",
+      ];
+  }
+}
+
 function taskAllowsGitMetadataWrite(task: TaskRecord): boolean {
   if (task.spec.constraints.some((constraint) =>
     /\b(?:do not|don't|must not|never)\s+(?:git\s+)?(?:commit|stage)\b/i.test(constraint)
@@ -328,6 +383,15 @@ export class ExternalCliRunner {
   readonly #evidenceIds: string[] = [];
   readonly #pendingQuestionAnswers = new Map<string, string>();
   #policyServer: PolicyHookServer | null = null;
+  /// Retries already spent on provider rate limits for the current task.
+  #rateLimitAttempts = 0;
+  /// Steering queued while a turn is in flight, delivered at the next boundary.
+  readonly #pendingContinuations: TurnContinuation[] = [];
+  /// Set when we killed the process ourselves to apply a steer promptly.
+  #steerRequested = false;
+  /// True while a turn is running that was asked a question, so its summary — the
+  /// one that actually contains the answer — is relayed as `coder.answered`.
+  #answerPending = false;
   readonly #authorizedToolIds = new Set<string>();
   readonly #authorizedEffects = new Map<string, number>();
 
@@ -346,17 +410,49 @@ export class ExternalCliRunner {
     this.#workspaceGuard.updateEditorState(state);
   }
 
-  async askCoder(): Promise<boolean> {
-    return false;
+  /// Queues a read-only question for the running agent. Answered in the next
+  /// turn's summary and relayed as `coder.answered`.
+  async askCoder(taskId: string, question: string): Promise<boolean> {
+    return this.#queueContinuation(taskId, { kind: "ask", text: question });
   }
 
-  async steer(): Promise<boolean> {
-    return false;
+  /// Queues a low-risk clarification and stops the current process at its next
+  /// boundary so it is applied without waiting for the turn to finish. The
+  /// session persists, so context is kept across the restart.
+  async steer(taskId: string, clarification: string): Promise<boolean> {
+    if (!this.#queueContinuation(taskId, { kind: "steer", text: clarification })) return false;
+    if (this.#process) {
+      this.#steerRequested = true;
+      this.#process.kill("SIGTERM");
+    }
+    return true;
   }
 
-  async followUp(): Promise<boolean> {
-    return false;
+  /// Queues extra work inside the accepted specification. Delivered at the end of
+  /// the current turn, so the task does not complete before it is done.
+  async followUp(taskId: string, addition: string): Promise<boolean> {
+    return this.#queueContinuation(taskId, { kind: "followUp", text: addition });
   }
+
+  #queueContinuation(taskId: string, continuation: TurnContinuation): boolean {
+    // Steering is only meaningful for the task this runner is actually driving.
+    if (taskId !== this.#taskId) return false;
+    const text = continuation.text.trim();
+    if (!text) return false;
+    this.#pendingContinuations.push({ ...continuation, text });
+    this.#options.emit("coder.steering_queued", {
+      taskId,
+      backend: this.#backend,
+      kind: continuation.kind,
+      pending: this.#pendingContinuations.length,
+    });
+    return true;
+  }
+
+  #takeContinuations(): TurnContinuation[] {
+    return this.#pendingContinuations.splice(0);
+  }
+
 
   handleEvents(events: readonly DomainEvent[]): void {
     for (const event of events) {
@@ -372,7 +468,7 @@ export class ExternalCliRunner {
         case "task.resumed": {
           const answer = this.#pendingQuestionAnswers.get(taskId);
           this.#pendingQuestionAnswers.delete(taskId);
-          void this.#startTask(taskId, true, answer);
+          void this.#startTask(taskId, true, answer ? [{ kind: "answer", text: answer }] : []);
           break;
         }
         case "task.pauseRequested":
@@ -392,6 +488,9 @@ export class ExternalCliRunner {
 
   async dispose(): Promise<void> {
     this.#generation += 1;
+    this.#pendingContinuations.length = 0;
+    this.#steerRequested = false;
+    this.#answerPending = false;
     this.#process?.kill("SIGTERM");
     this.#process = null;
     this.#stopPolicyHookServer();
@@ -399,7 +498,11 @@ export class ExternalCliRunner {
     this.#taskId = null;
   }
 
-  async #startTask(taskId: string, resumed: boolean, answer?: string): Promise<void> {
+  async #startTask(
+    taskId: string,
+    resumed: boolean,
+    continuations: readonly TurnContinuation[] = [],
+  ): Promise<void> {
     const generation = ++this.#generation;
     this.#process?.kill("SIGTERM");
     this.#process = null;
@@ -420,6 +523,12 @@ export class ExternalCliRunner {
         ? task.codingSession.id
         : null;
     this.#evidenceIds.length = 0;
+    this.#steerRequested = false;
+    if (!resumed) {
+      this.#rateLimitAttempts = 0;
+      this.#answerPending = false;
+      this.#pendingContinuations.length = 0;
+    }
     await this.#workspaceGuard.start(task.id, task.activeRunId, task.repositoryId);
     if (this.#sessionId && this.#options.onSessionBound) {
       const binding = await this.#options.onSessionBound(
@@ -435,14 +544,9 @@ export class ExternalCliRunner {
       }
     }
 
-    const prompt = answer
-      ? [
-          taskPrompt(task, resumed, this.#options.getArtifacts?.(task.spec.attachmentIds) ?? []),
-          "",
-          `The exact answer to your pending question is: ${answer}`,
-          "Continue the same task. Do not reinterpret this as a broader specification amendment.",
-        ].join("\n")
-      : taskPrompt(task, resumed, this.#options.getArtifacts?.(task.spec.attachmentIds) ?? []);
+    const base = taskPrompt(task, resumed, this.#options.getArtifacts?.(task.spec.attachmentIds) ?? []);
+    const steering = continuations.flatMap((continuation) => continuationLines(continuation));
+    const prompt = steering.length > 0 ? [base, "", ...steering].join("\n") : base;
     await this.#runTurn(task, generation, prompt, 0);
   }
 
@@ -474,7 +578,15 @@ export class ExternalCliRunner {
     const route = resolveTaskRoute(task, this.#runtimeSettings);
     const model = modelForExternalBackend(this.#backend, route.modelPattern);
     const policyHook = this.#startPolicyHookServer(task);
-    const argv = this.#arguments(executable, model, task, this.#policyHookCommand());
+    // A commit-authorizing task in a linked worktree must be able to write the
+    // worktree's git directory *and* the main repository's shared store, both of
+    // which sit outside the working tree.
+    const writableGitRoots = taskAllowsGitMetadataWrite(task)
+      ? await gitLayout(task.repositoryId)
+          .then(gitWritableRoots)
+          .catch(() => [join(task.repositoryId, ".git")])
+      : [];
+    const argv = this.#arguments(executable, model, task, this.#policyHookCommand(), writableGitRoots);
     const environment = this.#processEnvironment();
     environment["MAMACHI_POLICY_URL"] = policyHook.url;
     environment["MAMACHI_POLICY_TOKEN"] = policyHook.token;
@@ -548,10 +660,40 @@ export class ExternalCliRunner {
         this.#taskId = null;
         return;
       }
+      // We stopped the process ourselves to apply a steer. The kill makes the exit
+      // code non-zero, so this has to be handled before the error branch — the
+      // same reason the pause checks sit above it.
+      if (this.#steerRequested) {
+        this.#steerRequested = false;
+        if (await this.#continueWithSteering(task, generation, turnId, turn.changedFiles, true)) return;
+      }
 
       const error = this.#resultError ?? (exitCode === 0 ? null : stderr || `${this.#backend} exited with code ${exitCode}`);
       await this.#recordTurnEvidence(task, turnId, turn.changedFiles, error);
       if (error) {
+        // A rate limit is transient, and failing here would throw away a run the
+        // user then has to redo. Wait and resume the same session instead.
+        const delays = this.#options.rateLimitDelaysMs ?? defaultRateLimitDelaysMs;
+        if (isTransientRateLimit(error) && this.#rateLimitAttempts < delays.length) {
+          const waitMs = rateLimitDelayMs(this.#rateLimitAttempts, error, delays);
+          this.#rateLimitAttempts += 1;
+          this.#options.emit("coder.rate_limited", {
+            taskId: task.id,
+            backend: this.#backend,
+            attempt: this.#rateLimitAttempts,
+            maxAttempts: delays.length,
+            waitMs,
+          });
+          this.#process = null;
+          await Bun.sleep(waitMs);
+          // The task may have been cancelled, paused or superseded while waiting.
+          if (generation !== this.#generation || this.#taskId !== task.id) return;
+          const current = this.#options.getTask(task.id);
+          if (!current || (current.state !== "running" && current.state !== "pause_requested")) return;
+          this.#workspaceGuard.finish();
+          void this.#startTask(task.id, true, this.#takeContinuations());
+          return;
+        }
         await this.#fail(task, this.#actionableError(error));
         return;
       }
@@ -575,6 +717,16 @@ export class ExternalCliRunner {
       if (!summary) {
         await this.#fail(task, `${this.#backend} ended without a final task summary`);
         return;
+      }
+      // This turn answered a queued question, so its summary carries the answer.
+      if (this.#answerPending) {
+        this.#answerPending = false;
+        this.#options.emit("coder.answered", { taskId: task.id, backend: this.#backend, answer: summary });
+      }
+      // Anything queued during the turn is delivered before completion, so a
+      // follow-up cannot be lost by the task finishing first.
+      if (this.#pendingContinuations.length > 0) {
+        if (await this.#continueWithSteering(task, generation, turnId, turn.changedFiles, false)) return;
       }
 
       const completion = await this.#options.onComplete(task.id, summary, [...this.#evidenceIds]);
@@ -619,20 +771,10 @@ export class ExternalCliRunner {
   }
 
   #policyHookCommand(): string {
-    const fallback = JSON.stringify({
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason: "Mamachi policy service was unavailable; the tool was blocked",
-      },
-    });
-    return [
-      'response="$(/usr/bin/curl --fail --silent --show-error --max-time 35',
-      '--request POST --header "Authorization: Bearer $MAMACHI_POLICY_TOKEN"',
-      '--header "Content-Type: application/json" --data-binary @- "$MAMACHI_POLICY_URL")"',
-      `|| { printf '%s\\n' '${fallback}'; exit 0; };`,
-      "printf '%s' \"$response\"",
-    ].join(" ");
+    // Runs the daemon's own binary rather than a POSIX shell pipeline, so the hook
+    // — which fails closed, and would therefore deny every tool call if it could
+    // not run — works on Windows and Linux as well as macOS.
+    return policyHookCommand(process.execPath, Bun.main);
   }
 
   #startPolicyHookServer(task: TaskRecord): PolicyHookServer {
@@ -722,6 +864,37 @@ export class ExternalCliRunner {
     }
   }
 
+  /// Delivers queued steering as another turn on the same session. Returns true
+  /// when a turn was started, meaning the caller must not also complete or fail.
+  async #continueWithSteering(
+    task: TaskRecord,
+    generation: number,
+    turnId: string,
+    changedFiles: readonly string[],
+    recordEvidence: boolean,
+  ): Promise<boolean> {
+    const continuations = this.#takeContinuations();
+    if (continuations.length === 0) return false;
+    // Work done by an interrupted turn still has to be attributed. A turn that
+    // ended on its own has already had its evidence recorded above.
+    if (recordEvidence) await this.#recordTurnEvidence(task, turnId, [...changedFiles], null);
+    if (generation !== this.#generation || this.#taskId !== task.id) return false;
+    const current = this.#options.getTask(task.id);
+    if (!current || current.state !== "running") return false;
+
+    // The answer arrives in the summary of the turn the question is delivered
+    // *into*, so the relay is armed here and fires when that turn ends.
+    if (continuations.some((continuation) => continuation.kind === "ask")) this.#answerPending = true;
+    this.#options.emit("coder.steering_delivered", {
+      taskId: task.id,
+      backend: this.#backend,
+      kinds: continuations.map((continuation) => continuation.kind),
+    });
+    this.#workspaceGuard.finish();
+    void this.#startTask(task.id, true, continuations);
+    return true;
+  }
+
   #consumePolicyAuthorization(id: string, name: string, input: Record<string, unknown>): boolean {
     const idAllowed = this.#authorizedToolIds.delete(id);
     const effect = fingerprintToolEffect(name, input);
@@ -736,8 +909,10 @@ export class ExternalCliRunner {
     model: string | undefined,
     task: TaskRecord,
     policyHookCommand: string,
+    writableGitRoots: readonly string[] = [],
   ): string[] {
     const gitMetadataWriteAllowed = taskAllowsGitMetadataWrite(task);
+    const gitRoots = writableGitRoots.length > 0 ? writableGitRoots : [join(task.repositoryId, ".git")];
     if (this.#backend === "codex") {
       const hookConfig = [
         "{ matcher = \".*\", hooks = [",
@@ -755,7 +930,7 @@ export class ExternalCliRunner {
         "-c",
         'approval_policy="never"',
         ...(gitMetadataWriteAllowed
-          ? ["-c", `sandbox_workspace_write.writable_roots=[${JSON.stringify(join(task.repositoryId, ".git"))}]`]
+          ? ["-c", `sandbox_workspace_write.writable_roots=[${gitRoots.map((root) => JSON.stringify(root)).join(",")}]`]
           : []),
       ];
       if (this.#sessionId) {
@@ -776,7 +951,7 @@ export class ExternalCliRunner {
         "exec",
         "--json",
         ...policyArguments,
-        ...(gitMetadataWriteAllowed ? ["--add-dir", join(task.repositoryId, ".git")] : []),
+        ...(gitMetadataWriteAllowed ? gitRoots.flatMap((root) => ["--add-dir", root]) : []),
         "--skip-git-repo-check",
         ...(model ? ["--model", model] : []),
         "-",

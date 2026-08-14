@@ -9,6 +9,7 @@ import {
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ActionResult, DomainEvent } from "@mamachi/protocol";
 import type { TaskRecord } from "./domain.ts";
+import { defaultRateLimitDelaysMs, isTransientRateLimit, rateLimitDelayMs } from "./rate-limit.ts";
 import type {
   CapturedContext,
   EvidenceArtifact,
@@ -67,6 +68,8 @@ export interface OmpRunnerOptions {
   openSession?: (sessionFile: string) => Promise<SessionManager>;
   workspaceGuard?: WorkspaceGuard;
   runtimeSettings?: RuntimeSettings;
+  /// Test seam; production uses `defaultRateLimitDelaysMs`.
+  rateLimitDelaysMs?: readonly number[];
 }
 
 export class OmpRunner {
@@ -76,6 +79,8 @@ export class OmpRunner {
   #taskId: string | null = null;
   #generation = 0;
   #pauseRequested = false;
+  /// Retries already spent on provider rate limits for the current task.
+  #rateLimitAttempts = 0;
   #pauseAcknowledged = false;
   #runtimeSettings: RuntimeSettings;
   readonly #toolInputs = new Map<string, unknown>();
@@ -177,6 +182,7 @@ export class OmpRunner {
     this.#pauseRequested = task.state === "pause_requested";
     this.#pauseAcknowledged = false;
     this.#structuredSummary = null;
+    if (!resumed) this.#rateLimitAttempts = 0;
     this.#toolInputs.clear();
     this.#evidenceIds.length = 0;
     this.#pendingEvidence.clear();
@@ -498,6 +504,30 @@ export class OmpRunner {
     } catch (error) {
       if (generation !== this.#generation) return;
       const message = error instanceof Error ? error.message : String(error);
+      // A transient provider rate limit is worth waiting out: failing here would
+      // discard a run the user then has to redo. Same policy as the external CLI
+      // runners, so behaviour does not depend on which backend is selected.
+      const delays = this.#options.rateLimitDelaysMs ?? defaultRateLimitDelaysMs;
+      if (isTransientRateLimit(message) && this.#rateLimitAttempts < delays.length) {
+        const waitMs = rateLimitDelayMs(this.#rateLimitAttempts, message, delays);
+        this.#rateLimitAttempts += 1;
+        this.#options.emit("coder.rate_limited", {
+          taskId,
+          backend: "omp",
+          attempt: this.#rateLimitAttempts,
+          maxAttempts: delays.length,
+          waitMs,
+        });
+        await this.#disposeSession();
+        await Bun.sleep(waitMs);
+        // The task may have been cancelled, paused or superseded while waiting.
+        if (generation !== this.#generation || this.#taskId !== taskId) return;
+        const current = this.#options.getTask(taskId);
+        if (!current || (current.state !== "running" && current.state !== "pause_requested")) return;
+        this.#workspaceGuard.finish();
+        void this.#startTask(taskId, true, answer);
+        return;
+      }
       this.#options.emit("coder.error", { taskId, error: message });
       await this.#options.onFail(taskId, message);
       await this.#disposeSession();

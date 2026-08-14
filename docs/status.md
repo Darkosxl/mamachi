@@ -15,16 +15,19 @@ The integrated loop works end to end:
 > OMP / Codex / Claude session → evidence-gated completion → spoken brief and
 > inspectable artifacts
 
-It is local-first and runs one mutating coding job at a time. Conversation,
-status queries, safe steering, and unrelated queued work all remain available
-while coding runs.
+It is local-first and runs one mutating coding job per working tree, so several
+repositories — or several git worktrees of one repository — progress concurrently
+while no checkout ever has two agents in it. Total concurrency is capped
+independently of how many repositories are registered. Conversation, status
+queries, safe steering, and unrelated queued work all remain available while
+coding runs.
 
 ## Verification
 
 Reproduce with:
 
 ```bash
-bun run check                                      # 134 Bun + 48 Swift pass; no drift
+bun run check                                      # 201 Bun + 48 Swift pass; no drift
 MAMACHI_SIGN_MODE=adhoc bun run macos:build        # signed .app
 ```
 
@@ -34,9 +37,12 @@ and migrations, encryption, policy, the evidence gate, the fact projector, the
 observer, the workspace guard, both coding-backend runners, both voice engines,
 computer control, the IPC server, and the VS Code client.
 
-Provider-facing behavior (real Realtime turns, real Scribe/Flash cascade turns,
-real backend logins, microphone and wake-gesture handling on physical hardware)
-is exercised manually and is **not** covered by automated tests.
+Provider-facing behavior is exercised manually and is **not** covered by the
+deterministic suites above. What has actually been run against real providers —
+including a live Realtime session that validates the whole tool surface
+server-side, and a real coding run through the OMP backend — is recorded in
+[live-provider-tests.md](./live-provider-tests.md), along with what remains
+unverified (audio, Grok's live endpoint, the Codex and Claude CLIs, Windows).
 
 ---
 
@@ -85,6 +91,12 @@ is exercised manually and is **not** covered by automated tests.
   coder answer not grounded verbatim in the current user turn.
 - Equivalent in-flight research is deduplicated; substantive coding work is
   ordered ahead of queued fast/research tasks.
+- Read-only tasks (`spec.mode === "read_only"`) hold no repository lane, so a
+  lookup or question runs concurrently with that repository's coding agent under
+  its own budget. The restriction is enforced by the risk policy — writes,
+  publication, deployment and out-of-repository access are rejected, not gated —
+  because two agents writing one working tree is what lanes exist to prevent.
+  Write detection is shared with the workspace guard so the two cannot drift.
 - Provider keys, the encryption key, and the IPC token are consumed and removed
   before child spawn; the external runner strips the known secret set again.
 
@@ -99,7 +111,16 @@ is exercised manually and is **not** covered by automated tests.
   conflict, and records explicit reconciliation on resume.
 - Focused-editor paths canonicalized across macOS symlink aliases.
 - Deterministic fact projection separates implementation, verification,
-  blocker, decision, file, and progress state from model prose.
+  blocker, decision, file, and progress state from model prose. Pull requests a
+  task opened are recovered from recorded evidence, so an unopened one is never
+  reported as open.
+- A transient provider rate limit (429, overloaded, resource exhausted) waits and
+  resumes the same session on all three backends, bounded by three coarse delays
+  and honouring a clamped `retry-after`. Limits that will not clear on their own —
+  spent quota, billing, plan ceilings — still fail fast.
+- Coordinated cross-repository changes share a `linkGroupId`, run in parallel, and
+  can cross-reference each other's pull requests. The cross-link is dispatched as
+  a task, so the comment passes the same approval card as any other publication.
 - Read-only passive observer receives bounded projected facts, cannot call
   tools, cannot mutate controller state, and cannot add latency to the control
   path.
@@ -111,6 +132,13 @@ is exercised manually and is **not** covered by automated tests.
   bounded reconnect, and inactivity/cancellation watchdogs that replace wedged
   provider sessions automatically. The connection stays open while the
   microphone sleeps.
+- Grok Voice Agent as a third engine, reusing the Realtime bridge against xAI's
+  OpenAI-compatible endpoint, including its cumulative-input-transcript
+  divergence. Selectable in onboarding and Settings with its own Keychain-stored
+  xAI key; it does not require an OpenAI key.
+- The PreToolUse policy hook the external CLIs call is this daemon's own binary,
+  not a POSIX shell pipeline, so tool authorization is platform-independent. It
+  still fails closed on an unreachable, unauthorized, or unconfigured service.
 - Selectable cascaded engine: ElevenLabs Scribe v2 Realtime STT → GPT-5.5 via
   the streaming Responses API (reasoning effort `none`) → ElevenLabs Flash v2.5
   TTS, with chunk-relative character alignment accumulated into an absolute
@@ -121,6 +149,14 @@ is exercised manually and is **not** covered by automated tests.
   microphone sleep. No shell, filesystem, git, or edit tools.
 - Consequential changes pause at a safe boundary, persist a revised spec, and
   resume. Low-risk clarifications use direct steering.
+- Steering works on every backend, with the same wording, through
+  `ask_coder` / `steer_coder` / `follow_up_coder`. OMP steers the live session
+  in-turn. Codex and Claude read their prompt from stdin once per process and
+  expose no mid-turn input channel, so steering is queued and delivered as the
+  next turn's prompt on the same persisted session — immediately for a follow-up
+  or question at the turn's natural end, and for a steer by stopping the process
+  at its next boundary first. A queued follow-up therefore cannot be lost by the
+  task completing before it runs.
 - Completion, failure, and attention briefs queue durably while sleeping and are
   delivered on re-engagement. Open coder questions are restored from controller
   state and proactively relayed after reconnection.
@@ -199,7 +235,6 @@ Each of these is a real, scoped piece of work. Contributions welcome — see
 | Unix-domain socket IPC | The design specifies a Unix socket with length-prefixed frames. Reality is a loopback TCP WebSocket with Bearer auth. Everything else in that section is implemented. |
 | ~20 catalogued events | `intent.updated`, `task.phaseChanged`, `plan.updated`, `step.*`, `decision.recorded`, `blocker.*`, `verification.*`, and the `voice.*` lifecycle events have no schema and no emitter. Phase is derived, not evented. |
 | Relational read models | Eight tables exist as DDL with zero readers and zero writers. Intent drafts have no implementation at all. |
-| External-backend steering | `askCoder`/`steer`/`followUp` return `false` for Codex and Claude; live steering is OMP-only. `steerCoder`/`followUpCoder` are wired in the daemon but no voice tool calls them. |
 | Login item and automatic updater | Neither exists. Updates are explicitly manual; the release path is versioned, signed, notarized, and checksummed. |
 
 ## Release gates

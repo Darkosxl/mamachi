@@ -43,23 +43,28 @@ struct MenuBarView: View {
 
             Divider()
 
-            if let task = model.activeTask {
-                VStack(alignment: .leading) {
-                    Text("Coding")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(task.objective)
-                        .lineLimit(2)
-                    Text(task.state.replacingOccurrences(of: "_", with: " ").capitalized)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            if !model.activeTasks.isEmpty {
+                // One entry per agent, each controlling its own task. A single
+                // agent renders exactly as before.
+                let showRepository = model.activeTasks.count > 1
+                ForEach(model.activeTasks) { task in
+                    VStack(alignment: .leading) {
+                        Text(showRepository ? repositoryName(task.repositoryId) : "Coding")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(task.objective)
+                            .lineLimit(2)
+                        Text(task.state.replacingOccurrences(of: "_", with: " ").capitalized)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if task.state == "paused" || task.state == "awaiting_user" {
+                        Button("Resume") { model.controlTask("resume", taskId: task.id) }
+                    } else if task.state == "running" || task.state == "pause_requested" {
+                        Button("Pause") { model.controlTask("pause", taskId: task.id) }
+                    }
+                    Button("Cancel", role: .destructive) { model.controlTask("cancel", taskId: task.id) }
                 }
-                if task.state == "paused" || task.state == "awaiting_user" {
-                    Button("Resume Coding") { model.controlActiveTask("resume") }
-                } else if task.state == "running" || task.state == "pause_requested" {
-                    Button("Pause Coding") { model.controlActiveTask("pause") }
-                }
-                Button("Cancel Coding", role: .destructive) { model.controlActiveTask("cancel") }
             } else {
                 Text(model.daemonConnected ? "Coder idle" : "Starting daemon…")
                     .foregroundStyle(.secondary)
@@ -73,6 +78,38 @@ struct MenuBarView: View {
                 Label(URL(filePath: model.workspace).lastPathComponent, systemImage: "folder")
             }
 
+            // Each registered repository gets its own agent lane, so this is how
+            // one concurrent agent becomes several.
+            Button {
+                model.addWorkspaces()
+            } label: {
+                Label("Add Repositories…", systemImage: "folder.badge.plus")
+            }
+
+            // A worktree is a second lane for the *same* repository.
+            Button {
+                model.promptForWorktree()
+            } label: {
+                Label("Add Worktree…", systemImage: "arrow.triangle.branch")
+            }
+
+            if model.workspaces.count > 1 {
+                Menu("Repositories (\(model.workspaces.count))") {
+                    ForEach(model.workspaces, id: \.self) { path in
+                        let busy = model.activeTasks.contains { $0.repositoryId == path }
+                        Button {
+                            if !busy { model.forgetWorkspace(path) }
+                        } label: {
+                            Label(
+                                repositoryName(path) + (busy ? " — agent running" : " — remove"),
+                                systemImage: busy ? "hammer.fill" : "minus.circle"
+                            )
+                        }
+                        .disabled(busy)
+                    }
+                }
+            }
+
             Button(action: model.openSettings) {
                 Label("Settings…", systemImage: "gear")
             }
@@ -82,5 +119,11 @@ struct MenuBarView: View {
             Button("Quit Mamachi", action: model.quitApplication)
                 .keyboardShortcut("q")
         }
+    }
+
+    /// Last path component of a repository path, for telling agents apart.
+    private func repositoryName(_ path: String) -> String {
+        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
     }
 }

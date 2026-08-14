@@ -10,6 +10,11 @@ final class AppModel: ObservableObject {
     @Published var isEngaged = false
     @Published var microphoneLevel = 0.0
     @Published var activeTaskId: String?
+    /// One running task per repository lane, oldest claim first. `activeTaskId`
+    /// remains the most recent of these so single-repository views are unchanged.
+    @Published var activeTaskIds: [String] = []
+    /// Every repository registered for dispatch, focused one first.
+    @Published var workspaces: [String] = []
     @Published var queue: [String] = []
     @Published var tasks: [TaskViewState] = []
     @Published var confirmations: [ConfirmationViewState] = []
@@ -22,6 +27,8 @@ final class AppModel: ObservableObject {
     @Published var needsAPIKey = false
     @Published var hasElevenLabsKey = false
     @Published var needsElevenLabsKey = false
+    @Published var hasXaiKey = false
+    @Published var needsXaiKey = false
     @Published var drawerExpanded = false
     @Published var collapsedOverlaySize: OverlaySizePreset
     @Published var expandedOverlaySize: OverlaySizePreset
@@ -75,8 +82,28 @@ final class AppModel: ObservableObject {
         return tasks.first(where: { $0.id == activeTaskId })
     }
 
+    /// Every agent currently holding a repository lane.
+    var activeTasks: [TaskViewState] {
+        activeTaskIds.compactMap { id in tasks.first(where: { $0.id == id }) }
+    }
+
+    /// True when any lane — not only the most recent one — is blocked on you.
+    var anyAwaitingUser: Bool {
+        activeTasks.contains { $0.state == "awaiting_user" }
+    }
+
+    /// Tasks with a pending approval card, so each agent's Resume button is
+    /// gated by its own approval rather than by any lane's.
+    var taskIdsAwaitingApproval: Set<String> {
+        Set(confirmations.filter { $0.state == "pending" }.map(\.taskId))
+    }
+
+    /// A confirmation from any lane blocks that lane, so surface the first one
+    /// rather than only the most recently started agent's.
     var pendingConfirmation: ConfirmationViewState? {
-        confirmations.first(where: { $0.taskId == activeTaskId && $0.state == "pending" })
+        let active = Set(activeTaskIds)
+        return confirmations.first(where: { active.contains($0.taskId) && $0.state == "pending" })
+            ?? confirmations.first(where: { $0.state == "pending" })
     }
 
     var pendingConfirmations: [ConfirmationViewState] {
@@ -96,10 +123,14 @@ final class AppModel: ObservableObject {
             ?? .unavailable(codingAgentBackend)
     }
     var menuBarStatusText: String {
-        if attentionMessage != nil || pendingConfirmation != nil || activeTask?.state == "awaiting_user" {
+        if attentionMessage != nil || pendingConfirmation != nil || anyAwaitingUser {
             return "Mamachi needs you"
         }
         if isEngaged { return voiceState.label }
+        if activeTasks.count > 1 {
+            let coding = activeTasks.filter { $0.state == "running" }.count
+            return coding > 1 ? "Coding in \(coding) repos" : "\(activeTasks.count) agents"
+        }
         if let activeTask {
             return activeTask.state == "running" ? "Coding" : activeTask.stateLabel
         }
@@ -107,7 +138,7 @@ final class AppModel: ObservableObject {
     }
 
     var menuBarSystemImage: String {
-        if attentionMessage != nil || pendingConfirmation != nil || activeTask?.state == "awaiting_user" {
+        if attentionMessage != nil || pendingConfirmation != nil || anyAwaitingUser {
             return "exclamationmark.circle.fill"
         }
         if isEngaged { return "waveform" }
@@ -119,7 +150,7 @@ final class AppModel: ObservableObject {
         if !daemonConnected {
             return .dormant(text: errorMessage == nil ? "Starting…" : "Offline")
         }
-        if attentionMessage != nil || pendingConfirmation != nil || activeTask?.state == "awaiting_user" {
+        if attentionMessage != nil || pendingConfirmation != nil || anyAwaitingUser {
             return .attention(text: "Needs you")
         }
         if voiceState == .error { return .attention(text: voiceState.label) }
@@ -190,6 +221,7 @@ final class AppModel: ObservableObject {
         transcripts = (try? transcriptStore?.load()) ?? []
         hasAPIKey = ((try? keychain.loadAPIKey()) ?? nil) != nil
         hasElevenLabsKey = ((try? keychain.loadElevenLabsKey()) ?? nil) != nil
+        hasXaiKey = ((try? keychain.loadXaiKey()) ?? nil) != nil
         workspace = UserDefaults.standard.string(forKey: "workspace")
             ?? ProcessInfo.processInfo.environment["MAMACHI_WORKSPACE"]
             ?? (try? DaemonProcess.projectRoot().path)
@@ -451,6 +483,23 @@ final class AppModel: ObservableObject {
             return
         }
         do {
+            // Grok speaks its own provider, so it needs an xAI key and no OpenAI one.
+            if voiceEngine == .grok {
+                guard let xaiKey = try keychain.loadXaiKey(), !xaiKey.isEmpty else {
+                    resumeEngagementAfterKey = isEngaged
+                    isEngaged = false
+                    ipc.reportVoiceEngagement(false, playback: nil)
+                    needsXaiKey = true
+                    errorMessage = "Add an xAI API key to use the Grok voice."
+                    openSettings()
+                    return
+                }
+                needsXaiKey = false
+                voiceState = .connecting
+                ipc.reportVoiceEngagement(isEngaged, playback: nil)
+                ipc.sendRequest(type: "voice.connect", payload: ["xaiApiKey": xaiKey])
+                return
+            }
             guard let apiKey = try keychain.loadAPIKey(), !apiKey.isEmpty else {
                 resumeEngagementAfterKey = isEngaged
                 isEngaged = false
@@ -557,6 +606,35 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func saveXaiKey(_ rawKey: String) {
+        let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            removeXaiKey()
+            return
+        }
+        do {
+            try keychain.saveXaiKey(key)
+            hasXaiKey = true
+            needsXaiKey = false
+            let shouldEngage = resumeEngagementAfterKey
+            resumeEngagementAfterKey = false
+            if shouldEngage { isEngaged = true }
+            if shouldEngage || pendingText != nil { connectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeXaiKey() {
+        do {
+            try keychain.deleteXaiKey()
+            hasXaiKey = false
+            if voiceEngine == .grok { disconnectVoice() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func chooseWorkspace() {
         let panel = NSOpenPanel()
         panel.title = "Select a coding workspace"
@@ -571,8 +649,67 @@ final class AppModel: ObservableObject {
         ipc.sendRequest(type: "workspace.select", payload: ["path": workspace])
     }
 
+    /// Adds repositories Mamachi may dispatch into without changing which one
+    /// has editor focus. Each added repository gets its own agent lane, so this
+    /// is how you go from one concurrent agent to several.
+    func addWorkspaces() {
+        let panel = NSOpenPanel()
+        panel.title = "Add repositories Mamachi can work in"
+        panel.prompt = "Add Repositories"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(filePath: workspace, directoryHint: .isDirectory)
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            ipc.sendRequest(type: "workspace.register", payload: ["path": url.path])
+        }
+    }
+
+    /// Prompts for a name, then adds a worktree for the focused repository.
+    func promptForWorktree() {
+        let alert = NSAlert()
+        alert.messageText = "Add a worktree"
+        alert.informativeText =
+            "A worktree is a second checkout of \(URL(filePath: workspace).lastPathComponent), "
+            + "so another agent can work on it at the same time. The name becomes the branch."
+        alert.addButton(withTitle: "Add Worktree")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "retry-logic"
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        addWorktree(named: field.stringValue)
+    }
+
+    /// Adds a git worktree for the focused repository and registers it, so that
+    /// one repository can host two agents at once without sharing a checkout.
+    func addWorktree(named name: String, repository: String? = nil) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var payload: [String: Any] = ["name": trimmed]
+        if let repository { payload["path"] = repository }
+        ipc.sendRequest(type: "workspace.createWorktree", payload: payload)
+    }
+
+    /// Stops dispatching into a repository. Rejected by the daemon while an
+    /// agent still holds that lane.
+    func forgetWorkspace(_ path: String) {
+        ipc.sendRequest(type: "workspace.forget", payload: ["path": path])
+    }
+
+    /// Targets the most recently started agent. Kept for surfaces that only ever
+    /// show one agent (menu bar, collapsed pill).
     func controlActiveTask(_ action: String) {
         guard let task = activeTask else { return }
+        controlTask(action, taskId: task.id)
+    }
+
+    /// Controls one specific agent. With several lanes running, a control has to
+    /// name its task — otherwise the drawer's buttons would all act on whichever
+    /// agent happened to start last.
+    func controlTask(_ action: String, taskId: String) {
+        guard let task = tasks.first(where: { $0.id == taskId }) else { return }
         switch action {
         case "pause":
             sendCommand(
@@ -764,6 +901,7 @@ final class AppModel: ObservableObject {
             errorMessage = nil
             syncRuntimeSettings()
             ipc.reportVoiceEngagement(isEngaged, playback: nil)
+            if let registered = payload["workspaces"] as? [String] { workspaces = registered }
             applySnapshot(payload["snapshot"] as? [String: Any])
             applyFacts(payload["facts"] as? [String: Any])
         case "response":
@@ -782,6 +920,9 @@ final class AppModel: ObservableObject {
             applyFacts(payload["facts"] as? [String: Any])
         case "workspace.changed":
             if let path = payload["path"] as? String { workspace = path }
+            if let registered = payload["workspaces"] as? [String] { workspaces = registered }
+        case "workspace.registered":
+            if let registered = payload["workspaces"] as? [String] { workspaces = registered }
         case "context.captured":
             if
                 let id = payload["id"] as? String,
@@ -957,6 +1098,11 @@ final class AppModel: ObservableObject {
     private func applySnapshot(_ rawSnapshot: [String: Any]?) {
         guard let rawSnapshot else { return }
         activeTaskId = rawSnapshot["activeTaskId"] as? String
+        let rawLanes = rawSnapshot["lanes"] as? [[String: Any]] ?? []
+        // Read-only lookups hold no lane but are live agents, so they get a card
+        // too — otherwise concurrent question-answering would be invisible.
+        activeTaskIds = rawLanes.compactMap { $0["taskId"] as? String }
+            + (rawSnapshot["readOnlyRuns"] as? [String] ?? [])
         queue = rawSnapshot["queue"] as? [String] ?? []
         guard let rawTasks = rawSnapshot["tasks"] as? [[String: Any]] else { return }
         let previousByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
@@ -975,6 +1121,7 @@ final class AppModel: ObservableObject {
                 state: state,
                 revision: revision,
                 objective: objective,
+                repositoryId: rawTask["repositoryId"] as? String ?? "",
                 terminalSummary: rawTask["terminalSummary"] as? String,
                 recentActivity: previous?.recentActivity
             )
@@ -1053,10 +1200,8 @@ final class AppModel: ObservableObject {
                 state: state
             )
         }
-        if
-            let activeTaskId,
-            let question = tasks.first(where: { $0.id == activeTaskId })?.pendingQuestion
-        {
+        // Any blocked lane deserves attention, not just the newest agent's.
+        if let question = activeTasks.compactMap(\.pendingQuestion).first(where: { !$0.isEmpty }) {
             attentionMessage = question
         }
     }
