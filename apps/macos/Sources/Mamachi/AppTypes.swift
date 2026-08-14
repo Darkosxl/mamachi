@@ -22,6 +22,8 @@ struct TaskViewState: Identifiable, Equatable {
     var recentActivity: String?
     // Display-only facts populated as richer domain events land. Defaulted so
     // existing initializers stay source-compatible.
+    /// Absolute repository path. Names the agent when several run at once.
+    var repositoryId: String = ""
     var phase: String? = nil
     var currentStep: String? = nil
     /// Grounded progress in percent (0–100) from the daemon fact projector.
@@ -40,6 +42,12 @@ struct TaskViewState: Identifiable, Equatable {
 
     var isTerminal: Bool {
         ["completed", "failed", "cancelled"].contains(state)
+    }
+
+    /// Last path component of the repository, used as the agent's short name.
+    var repositoryName: String {
+        let trimmed = repositoryId.hasSuffix("/") ? String(repositoryId.dropLast()) : repositoryId
+        return trimmed.split(separator: "/").last.map(String.init) ?? trimmed
     }
 
     var stateLabel: String {

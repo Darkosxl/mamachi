@@ -9,7 +9,10 @@ final class AppModel: ObservableObject {
     @Published var voiceState: VoiceConnectionState = .disconnected
     @Published var isEngaged = false
     @Published var microphoneLevel = 0.0
-    @Published var activeTaskId: String?
+    /// One running agent per repository, ordered by repository.
+    @Published var activeTaskIds: [String] = []
+    /// Which agent the overlay is showing. Sticky while that agent is running.
+    @Published var focusedTaskId: String?
     @Published var queue: [String] = []
     @Published var tasks: [TaskViewState] = []
     @Published var confirmations: [ConfirmationViewState] = []
@@ -70,13 +73,28 @@ final class AppModel: ObservableObject {
     private var errorDismissTask: Task<Void, Never>?
     private var codingAgentMonitorTask: Task<Void, Never>?
 
+    /// Every running agent, in the daemon's repository order.
+    var activeTasks: [TaskViewState] {
+        activeTaskIds.compactMap { id in tasks.first(where: { $0.id == id }) }
+    }
+
+    /// The agent the overlay speaks for. Views stay single-agent; the user
+    /// changes which agent that is with `focusTask`.
     var activeTask: TaskViewState? {
-        guard let activeTaskId else { return nil }
-        return tasks.first(where: { $0.id == activeTaskId })
+        let active = activeTasks
+        if let focusedTaskId, let focused = active.first(where: { $0.id == focusedTaskId }) {
+            return focused
+        }
+        return active.first
+    }
+
+    func focusTask(_ taskId: String) {
+        focusedTaskId = taskId
     }
 
     var pendingConfirmation: ConfirmationViewState? {
-        confirmations.first(where: { $0.taskId == activeTaskId && $0.state == "pending" })
+        let active = Set(activeTaskIds)
+        return confirmations.first(where: { active.contains($0.taskId) && $0.state == "pending" })
     }
 
     var pendingConfirmations: [ConfirmationViewState] {
@@ -956,7 +974,8 @@ final class AppModel: ObservableObject {
 
     private func applySnapshot(_ rawSnapshot: [String: Any]?) {
         guard let rawSnapshot else { return }
-        activeTaskId = rawSnapshot["activeTaskId"] as? String
+        activeTaskIds = rawSnapshot["activeTaskIds"] as? [String] ?? []
+        if let focusedTaskId, !activeTaskIds.contains(focusedTaskId) { self.focusedTaskId = nil }
         queue = rawSnapshot["queue"] as? [String] ?? []
         guard let rawTasks = rawSnapshot["tasks"] as? [[String: Any]] else { return }
         let previousByID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
@@ -978,6 +997,7 @@ final class AppModel: ObservableObject {
                 terminalSummary: rawTask["terminalSummary"] as? String,
                 recentActivity: previous?.recentActivity
             )
+            task.repositoryId = rawTask["repositoryId"] as? String ?? ""
             task.pendingQuestion = rawTask["pendingQuestion"] as? String
             task.createdAt = Self.parseDate(rawTask["createdAt"])
             task.specHistory = (rawTask["specHistory"] as? [[String: Any]] ?? []).compactMap { entry in
@@ -1053,11 +1073,14 @@ final class AppModel: ObservableObject {
                 state: state
             )
         }
-        if
-            let activeTaskId,
-            let question = tasks.first(where: { $0.id == activeTaskId })?.pendingQuestion
+        // Any running agent may be blocked; surface the first one waiting, and
+        // say which repository it belongs to when more than one is running.
+        if let blocked = activeTasks.first(where: { $0.pendingQuestion?.isEmpty == false }),
+           let question = blocked.pendingQuestion
         {
-            attentionMessage = question
+            attentionMessage = activeTaskIds.count > 1
+                ? "\(blocked.repositoryName): \(question)"
+                : question
         }
     }
 

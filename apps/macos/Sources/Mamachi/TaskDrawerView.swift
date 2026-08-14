@@ -13,6 +13,9 @@ struct TaskDrawerView: View {
     let attentionMessage: String?
     let hasPendingApproval: Bool
     let onControlTask: (String) -> Void
+    /// Every running agent, one per repository. Single-element in the common case.
+    var activeTasks: [TaskViewState] = []
+    var onFocusTask: ((String) -> Void)?
     var onReorderQueue: ((_ taskId: String, _ offset: Int) -> Void)?
     var onRemoveQueued: ((_ taskId: String) -> Void)?
     var onRemoveContext: ((CapturedContextViewState) -> Void)?
@@ -27,6 +30,9 @@ struct TaskDrawerView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                if activeTasks.count > 1 {
+                    agentPicker
+                }
                 if let task = activeTask {
                     activeTaskCard(task)
                 } else {
@@ -50,6 +56,47 @@ struct TaskDrawerView: View {
         }
         .frame(maxHeight: .infinity)
         .accessibilityLabel("Task drawer")
+    }
+
+    // MARK: - Agents
+
+    /// One tab per running agent, shown only while several are running. The
+    /// rest of the drawer describes whichever agent is selected here.
+    private var agentPicker: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            SectionLabel("Agents")
+            HStack(spacing: 5) {
+                ForEach(activeTasks) { task in
+                    agentTab(task, selected: task.id == activeTask?.id)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func agentTab(_ task: TaskViewState, selected: Bool) -> some View {
+        let background: Color = selected
+            ? Theme.statusColor(task.state).opacity(0.18)
+            : Color.primary.opacity(0.05)
+        return Button { onFocusTask?(task.id) } label: {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(Theme.statusColor(task.state))
+                    .frame(width: 5, height: 5)
+                Text(task.repositoryName)
+                    .font(.system(size: 10, weight: selected ? .semibold : .regular, design: .rounded))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(background, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("\(task.repositoryName): \(task.objective)")
+        .accessibilityLabel("Agent in \(task.repositoryName)")
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     // MARK: - Current objective

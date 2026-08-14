@@ -42,7 +42,7 @@ describe("FactProjector", () => {
         if (result.status !== "accepted") throw new Error("Artifact projection failed");
       };
 
-      expect(projector.project(controller.snapshot()).activeTask).toMatchObject({
+      expect(projector.project(controller.snapshot()).activeTasks[0]).toMatchObject({
         phase: "understanding",
         progress: 15,
         implementationState: "pending",
@@ -56,7 +56,7 @@ describe("FactProjector", () => {
         result: { text: "source" },
         isError: false,
       });
-      expect(projector.project(controller.snapshot()).activeTask).toMatchObject({
+      expect(projector.project(controller.snapshot()).activeTasks[0]).toMatchObject({
         phase: "execution",
         progress: 35,
         implementationState: "observed",
@@ -69,7 +69,7 @@ describe("FactProjector", () => {
         result: { status: "ok" },
         isError: false,
       });
-      expect(projector.project(controller.snapshot()).activeTask).toMatchObject({
+      expect(projector.project(controller.snapshot()).activeTasks[0]).toMatchObject({
         phase: "implementation",
         progress: 65,
         changedFiles: ["src/feature.ts"],
@@ -83,7 +83,7 @@ describe("FactProjector", () => {
         result: { exitCode: 1 },
         isError: true,
       });
-      expect(projector.project(controller.snapshot()).activeTask).toMatchObject({
+      expect(projector.project(controller.snapshot()).activeTasks[0]).toMatchObject({
         phase: "verification",
         progress: 75,
         currentStep: "Fixing a failed verification",
@@ -105,7 +105,7 @@ describe("FactProjector", () => {
         nextStep: "Review the evidence",
         model: "observer/mock",
       });
-      const verifiedFacts = projector.project(controller.snapshot()).activeTask;
+      const verifiedFacts = projector.project(controller.snapshot()).activeTasks[0];
       expect(verifiedFacts).toMatchObject({
         phase: "verification",
         progress: 90,

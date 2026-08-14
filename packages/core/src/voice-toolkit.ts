@@ -95,6 +95,9 @@ Brainstorming, hypotheticals, examples, and side discussion are non-operative. A
 # Active work
 Coding continues after submit_task returns. Stay available for unrelated conversation. For status, use get_task_status. Do not narrate routine tools. Surface blockers, consequential changes, requested status, and completion. Controller completion, failure, and input-needed events require an immediate brief update; never wait for the user to ask.
 
+# Concurrent agents
+Several coding agents can run at once, one per repository. A task submitted for a repository whose agent is busy is queued until that agent finishes; a task for a free repository starts immediately. Call get_task_status with taskId null for every running agent, and with an exact taskId for one of them. Every other task tool requires the exact taskId. When more than one agent is running, name the agent by its repository or objective before reporting its state, and never merge two agents' progress into one claim. If the user's instruction does not identify which agent they mean, ask before acting.
+
 # Workspace inspection
 You cannot inspect the repository yourself. Any request whose answer depends on current workspace state—including latest commits, branches, files, code, dependencies, tests, diagnostics, or logs—MUST call inspect_workspace. Never answer these from memory and never ask the user to run a command for you.
 
@@ -201,7 +204,8 @@ ${this.#host.getWorkspace()}
       {
         type: "function",
         name: "get_task_status",
-        description: "Read one authoritative view of a task or the active task.",
+        description:
+          "Read one authoritative view of a task by ID, or of every running agent when taskId is null.",
         parameters: {
           type: "object",
           additionalProperties: false,
@@ -543,6 +547,15 @@ ${this.#host.getWorkspace()}
         const view = input["view"];
         const views = new Set(["brief", "current_step", "plan", "queue", "changes", "verification", "decisions"]);
         if (typeof view !== "string" || !views.has(view)) throw new Error("get_task_status view is invalid");
+        if (input["taskId"] === null) {
+          // Null means "every agent I am running", so an unqualified status
+          // question is answered across all lanes instead of one arbitrary task.
+          const agents = this.#activeTasks();
+          return {
+            agents: agents.map((agent) => this.#status(agent, view)),
+            queue: this.#host.getSnapshot().queue,
+          };
+        }
         const task = this.#resolveTask(input["taskId"]);
         if (!task) return { status: "idle", queue: this.#host.getSnapshot().queue };
         return this.#status(task, view);
@@ -1119,12 +1132,23 @@ ${this.#host.getWorkspace()}
     throw new Error("Timed out waiting for the coding agent to reach a safe pause boundary");
   }
 
+  /// Every agent holding a repository lane. Falls back to the most recent task
+  /// so a question asked right after the last agent finished still answers.
+  #activeTasks(): TaskRecord[] {
+    const snapshot = this.#host.getSnapshot();
+    const active = snapshot.activeTaskIds.flatMap(
+      (taskId) => snapshot.tasks.find((task) => task.id === taskId) ?? [],
+    );
+    if (active.length > 0) return active;
+    const latest = snapshot.tasks.at(-1);
+    return latest ? [latest] : [];
+  }
+
   #resolveTask(taskId: unknown): TaskRecord | undefined {
     const snapshot = this.#host.getSnapshot();
     if (typeof taskId === "string") return snapshot.tasks.find((task) => task.id === taskId);
     if (taskId !== null) throw new Error("taskId must be a task ID or null");
-    if (snapshot.activeTaskId) return snapshot.tasks.find((task) => task.id === snapshot.activeTaskId);
-    return snapshot.tasks.at(-1);
+    return this.#activeTasks()[0];
   }
 
   #status(task: TaskRecord, view: string): unknown {
