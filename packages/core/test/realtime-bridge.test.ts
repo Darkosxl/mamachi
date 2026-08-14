@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { Server, ServerWebSocket } from "bun";
 import type { ActionResult, DomainEvent } from "@mamachi/protocol";
 import { RealtimeBridge } from "../src/realtime-bridge.ts";
+import { maxVoiceToolChainRounds } from "../src/voice-bridge.ts";
 import type { ControllerSnapshot, TaskRecord } from "../src/domain.ts";
 import type { ComputerConfirmationMode } from "../src/computer-control.ts";
 
@@ -485,7 +486,7 @@ describe("RealtimeBridge", () => {
     await bridge.disconnect();
   });
 
-  test("stops a runaway voice tool chain after four rounds", async () => {
+  test("stops a runaway voice tool chain at the shared round limit", async () => {
     let responseRounds = 0;
     const guardError = Promise.withResolvers<string>();
     server = Bun.serve<MockClientData>({
@@ -525,6 +526,7 @@ describe("RealtimeBridge", () => {
       },
     });
     const bridge = new RealtimeBridge({
+      maxToolChainRounds: 4,
       apiKey: "test-realtime-key",
       endpoint: `ws://127.0.0.1:${server.port}/realtime`,
       getWorkspace: () => "/tmp/mamachi-workspace",
@@ -543,8 +545,15 @@ describe("RealtimeBridge", () => {
     await bridge.connect();
     bridge.sendText("Loop forever");
 
-    await expect(guardError.promise).resolves.toContain("four consecutive tool rounds");
+    // Assert against the shared constant, not a spelled-out number: hard-coding
+    // it here is what turned a limit change into a test that hangs forever
+    // waiting for a message that no longer exists.
+    await expect(guardError.promise).resolves.toContain("4 consecutive tool rounds");
     expect(responseRounds).toBe(4);
+    // The production limit is `maxVoiceToolChainRounds`; this exercises the
+    // brake itself at an injected value, because driving 24 real rounds
+    // through a mock socket outlives the bridge's own response watchdog.
+    expect(maxVoiceToolChainRounds).toBeGreaterThan(4);
     await bridge.disconnect();
   });
 

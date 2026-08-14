@@ -1,6 +1,7 @@
 import WebSocket, { type RawData } from "ws";
 import type { DomainEvent } from "@mamachi/protocol";
 import type { CapturedContext } from "./artifact-store.ts";
+import { maxVoiceToolChainRounds, repositoryLabelForTask } from "./voice-bridge.ts";
 import type {
   PlaybackCursor,
   VoiceConnectKeys,
@@ -32,6 +33,10 @@ interface RealtimeBridgeOptions extends VoiceHostCallbacks {
   reconnectDelaysMs?: readonly number[];
   responseTimeoutMs?: number;
   cancellationTimeoutMs?: number;
+  /// Test seam. Production uses `maxVoiceToolChainRounds`; driving that many
+  /// real rounds through a mock socket outlives the response watchdog, so the
+  /// guard has to be exercisable at a smaller number.
+  maxToolChainRounds?: number;
 }
 
 interface FunctionCall {
@@ -54,6 +59,7 @@ export class RealtimeBridge implements VoiceBridge {
   readonly #reconnectDelaysMs: readonly number[];
   readonly #responseTimeoutMs: number;
   readonly #cancellationTimeoutMs: number;
+  readonly #maxToolChainRounds: number;
   readonly #toolkit: VoiceToolkit;
   #engaged: boolean;
   readonly #queuedBriefs = new Map<string, QueuedBrief>();
@@ -90,6 +96,7 @@ export class RealtimeBridge implements VoiceBridge {
       : [250, 1_000, 2_000, 5_000];
     this.#responseTimeoutMs = Math.max(1, options.responseTimeoutMs ?? 20_000);
     this.#cancellationTimeoutMs = Math.max(1, options.cancellationTimeoutMs ?? 2_000);
+    this.#maxToolChainRounds = Math.max(1, options.maxToolChainRounds ?? maxVoiceToolChainRounds);
     this.#engaged = options.initiallyEngaged ?? true;
     for (const brief of options.initialBriefs ?? []) this.#queuedBriefs.set(brief.taskId, brief);
     this.#toolkit = createVoiceToolkit(this.#createHost());
@@ -879,12 +886,12 @@ export class RealtimeBridge implements VoiceBridge {
       }
       return;
     }
-    if (this.#toolChainDepth >= 4) {
+    if (this.#toolChainDepth >= this.#maxToolChainRounds) {
       this.#toolChainDepth = 0;
       this.#responseExplicitUserInput = null;
       this.#responseAwaitingTranscription = false;
       this.#options.emit("voice.error", {
-        error: "Voice tool chain stopped after four consecutive tool rounds",
+        error: `Voice tool chain stopped after ${this.#maxToolChainRounds} consecutive tool rounds`,
       });
       this.#options.emit("voice.state", { state: "idle" });
       return;

@@ -24,6 +24,13 @@ export type CascadeReasoningEffort = (typeof cascadeReasoningEfforts)[number];
 
 export type VoiceResponseMode = "voice" | "text";
 
+/// How many consecutive tool rounds one turn may take before the bridge stops
+/// it. This is a runaway brake, not a budget: interactive computer control
+/// legitimately needs inspect → act → inspect again, and a correction on top of
+/// that. Barge-in and mute remain the human stop. Shared by both engines so the
+/// same request cannot behave differently depending on which one is selected.
+export const maxVoiceToolChainRounds = 24;
+
 /// Position of locally played assistant audio, reported by the app so a
 /// bridge can truncate provider/conversation history to exactly what the
 /// user heard. Structurally identical to `RealtimePlaybackCursor`.

@@ -8,6 +8,8 @@ import {
   defaultCascadeVoiceId,
   defaultSttModelId,
   defaultTtsModelId,
+  repositoryLabelForTask,
+  maxVoiceToolChainRounds,
 } from "./voice-bridge.ts";
 import type {
   CascadeBridgeOptions,
@@ -707,14 +709,11 @@ export class CascadeBridge implements VoiceBridge {
         // record outputs, stop the chain, request nothing further.
         if (calls.every((call) => call.name === "wait_for_user")) break;
         if (calls.some((call) => call.name === "mute_mamachi")) break;
-        // Interactive computer control (games, multi-step UI work) needs far
-        // more than the old 4 rounds; the cap is a runaway brake, not a
-        // budget — barge-in and mute remain the human stop. Realtime's own
-        // cap lives in its bridge and should be aligned when it migrates
-        // onto this toolkit.
-        if (rounds >= 24) {
+        // The cap is a runaway brake, not a budget; both engines read it from
+        // `voice-bridge.ts` so they cannot drift apart again.
+        if (rounds >= maxVoiceToolChainRounds) {
           this.#options.emit("voice.error", {
-            error: "Voice tool chain stopped after 24 consecutive tool rounds",
+            error: `Voice tool chain stopped after ${maxVoiceToolChainRounds} consecutive tool rounds`,
           });
           break;
         }
